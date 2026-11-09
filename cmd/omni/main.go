@@ -33,6 +33,10 @@ func main() {
 		err = runCmd(os.Args[2:])
 	case "chat":
 		err = chatCmd(os.Args[2:])
+	case "serve":
+		err = serveCmd(os.Args[2:])
+	case "ipc-client":
+		err = ipcClientCmd(os.Args[2:])
 	case "sessions":
 		err = sessionsCmd(os.Args[2:])
 	case "models":
@@ -51,7 +55,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Print(`omni — a local-first agent harness (v0.1)
+	fmt.Print(`omni — a local-first agent harness (v0.3)
 
 Usage:
   omni run "task"          Run one task with the agent and print the result
@@ -59,6 +63,9 @@ Usage:
   omni run -v "task"       Also show reasoning and tool results live
   omni chat                Streaming multi-turn REPL (Ctrl-C soft-interrupts)
   omni chat -resume <id>   Start the REPL from a saved session
+  omni serve               Speak the omni JSON-RPC protocol on stdio
+  omni serve --socket <p>  ... or on a Unix-domain socket for TUI/GUI clients
+  omni ipc-client          Scriptable protocol client (debug/verification)
   omni sessions            List saved sessions
   omni models              List models served at the endpoint
 

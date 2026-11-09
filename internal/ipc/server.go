@@ -1,0 +1,267 @@
+package ipc
+
+// Server: dispatches requests to a Handler, streams turn events back as
+// notifications. The Handler interface is the entire server surface — the
+// cmd/omni glue implements it over the engine; tests implement it over fakes.
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"sync"
+)
+
+// ---- params & results ----
+
+type InitializeParams struct {
+	Protocol int    `json:"protocol"`
+	Client   string `json:"client,omitempty"`
+}
+
+type InitializeResult struct {
+	Protocol      int    `json:"protocol"`
+	Server        string `json:"server"`
+	Version       string `json:"version,omitempty"`
+	Model         string `json:"model,omitempty"`
+	BaseURL       string `json:"baseUrl,omitempty"`
+	ContextWindow int    `json:"contextWindow,omitempty"`
+}
+
+type SessionInfo struct {
+	ID        string `json:"id"`
+	FirstTask string `json:"firstTask,omitempty"`
+	Modified  string `json:"modified,omitempty"`
+	SizeBytes int64  `json:"sizeBytes,omitempty"`
+}
+
+type SessionListResult struct {
+	Sessions []SessionInfo `json:"sessions"`
+}
+
+type SessionNewResult struct {
+	SessionID string `json:"sessionId"`
+}
+
+type SessionResumeParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+type SessionResumeResult struct {
+	SessionID string   `json:"sessionId"`
+	Snapshot  Snapshot `json:"snapshot"`
+}
+
+type TurnSubmitParams struct {
+	SessionID      string `json:"sessionId"`
+	Text           string `json:"text"`
+	IdempotencyKey string `json:"idempotencyKey"`
+}
+
+type TurnSubmitResult struct {
+	Accepted bool `json:"accepted"`
+}
+
+type TurnInterruptResult struct {
+	Interrupting bool `json:"interrupting"`
+}
+
+type StateSnapshotParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+type SnapshotMessage struct {
+	Role      string `json:"role"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
+	ToolName  string `json:"toolName,omitempty"`
+	Summary   bool   `json:"summary,omitempty"`
+}
+
+type Snapshot struct {
+	SessionID string            `json:"sessionId"`
+	Model     string            `json:"model,omitempty"`
+	Messages  []SnapshotMessage `json:"messages"`
+	TotalIn   int               `json:"totalIn"`
+	TotalOut  int               `json:"totalOut"`
+}
+
+// TurnOutcome closes one turn; Reason is done|interrupted|error|max_steps.
+type TurnOutcome struct {
+	Reason     string `json:"reason"`
+	Error      string `json:"error,omitempty"`
+	TokensIn   int    `json:"tokensIn,omitempty"`
+	TokensOut  int    `json:"tokensOut,omitempty"`
+	DurationMS int64  `json:"durationMs,omitempty"`
+}
+
+// Emitter is a connection-bound notification writer. The handler stores
+// emitters (Attach/Detach follow the connection lifecycle) and can re-point
+// a running turn's stream to a newly attached client — the reconnect story.
+type Emitter interface {
+	Emit(method string, params any)
+}
+
+// Handler is the server-side API. SubmitTurn blocks until the turn ends
+// (the Server runs it in its own goroutine so interrupt can arrive
+// concurrently); all other methods must be quick.
+type Handler interface {
+	Initialize(p InitializeParams) (InitializeResult, *RPCError)
+	SessionList() (SessionListResult, *RPCError)
+	SessionNew() (SessionNewResult, *RPCError)
+	// SessionResume opens a saved session; caller is this connection's
+	// emitter, so a reconnecting client re-attaches to a running turn.
+	SessionResume(sessionID string, caller Emitter) (SessionResumeResult, *RPCError)
+	SubmitTurn(p TurnSubmitParams) *RPCError
+	Interrupt() (bool, *RPCError)
+	Snapshot(sessionID string) (Snapshot, *RPCError)
+	Attach(e Emitter)
+	Detach(e Emitter)
+}
+
+// PreviewCap is the wire cap for any single text crossing IPC (ARCHITECTURE
+// §3): full content lives in the session store.
+const PreviewCap = 8 << 10
+
+// CapPreview truncates s to PreviewCap with a visible marker.
+func CapPreview(s string) (string, bool) {
+	if len(s) <= PreviewCap {
+		return s, false
+	}
+	return s[:PreviewCap] + " …[capped]", true
+}
+
+// ---- server ----
+
+// Server serves one connection of the line protocol.
+type Server struct {
+	w   io.Writer
+	wmu sync.Mutex
+	h   Handler
+}
+
+func NewServer(w io.Writer, h Handler) *Server {
+	return &Server{w: w, h: h}
+}
+
+// write serializes one framed message out.
+func (s *Server) write(b []byte) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return WriteMessage(s.w, b)
+}
+
+// Serve reads requests until EOF or ctx cancellation. In-flight request
+// goroutines are not aborted: a turn keeps running after its client
+// disconnects (the reconnect story depends on this).
+func (s *Server) Serve(ctx context.Context, r io.Reader) {
+	s.h.Attach(s)
+	defer s.h.Detach(s)
+	reader := NewReader(r)
+	for {
+		line, err := reader.Next()
+		if err != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		req, rpcErr := decodeFrame(line)
+		if rpcErr != nil {
+			s.tryWrite(encodeError(nil, rpcErr))
+			continue
+		}
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			// client→server notifications are not defined in v1; ignore
+			continue
+		}
+		go s.dispatch(req)
+	}
+}
+
+func (s *Server) tryWrite(b []byte, err error) {
+	if err != nil {
+		return
+	}
+	_ = s.write(b)
+}
+
+func (s *Server) dispatch(req *Request) {
+	respond := func(result any, rpcErr *RPCError) {
+		if rpcErr != nil {
+			s.tryWrite(encodeError(req.ID, rpcErr))
+			return
+		}
+		s.tryWrite(encodeResult(req.ID, result))
+	}
+
+	switch req.Method {
+	case MethodInitialize:
+		var p InitializeParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: err.Error()})
+			return
+		}
+		res, rpcErr := s.h.Initialize(p)
+		respond(res, rpcErr)
+	case MethodSessionList:
+		res, rpcErr := s.h.SessionList()
+		respond(res, rpcErr)
+	case MethodSessionNew:
+		res, rpcErr := s.h.SessionNew()
+		respond(res, rpcErr)
+	case MethodSessionResume:
+		var p SessionResumeParams
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.SessionID == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "sessionId required"})
+			return
+		}
+		res, rpcErr := s.h.SessionResume(p.SessionID, s)
+		respond(res, rpcErr)
+	case MethodTurnSubmit:
+		var p TurnSubmitParams
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.SessionID == "" || p.Text == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "sessionId and text required"})
+			return
+		}
+		if p.IdempotencyKey == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "idempotencyKey required"})
+			return
+		}
+		respond(TurnSubmitResult{Accepted: true}, nil) // accepted; completion arrives via turn.complete
+		go func() {
+			if rpcErr := s.h.SubmitTurn(p); rpcErr != nil {
+				// submit was rejected: report as an immediate failed turn
+				s.Emit(NotifyTurnComplete, TurnOutcome{Reason: "error", Error: rpcErr.Message})
+			}
+		}()
+	case MethodTurnInterrupt:
+		res, rpcErr := s.h.Interrupt()
+		respond(res, rpcErr)
+	case MethodStateSnapshot:
+		var p StateSnapshotParams
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.SessionID == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "sessionId required"})
+			return
+		}
+		snap, rpcErr := s.h.Snapshot(p.SessionID)
+		respond(SnapshotResult{Snapshot: snap}, rpcErr)
+	default:
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method: " + req.Method})
+	}
+}
+
+type SnapshotResult struct {
+	Snapshot Snapshot `json:"snapshot"`
+}
+
+// Emit serializes and writes one notification on this connection. Errors
+// (dead connections) are swallowed: emitters are pruned by Detach.
+func (s *Server) Emit(method string, params any) {
+	b, err := encodeNotification(method, params)
+	if err != nil {
+		return
+	}
+	_ = s.write(b)
+}
