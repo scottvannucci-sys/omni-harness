@@ -40,32 +40,30 @@ is core/UI, because UI churn (re-layouts, experiments) must not risk agent state
 
 ## 3. IPC protocol (the contract that enables the language split)
 
-JSON-RPC 2.0 over stdio (v0.2), Unix domain socket / named pipe and localhost TCP (v0.3).
+JSON-RPC 2.0, newline-delimited frames, versioned by an `initialize` handshake.
+Transports: stdio (spawned clients), Unix domain socket (POSIX), loopback TCP
+`127.0.0.1:8421` (Windows-viable; chosen over named pipes for stdlib-only
+implementation on both sides — DECISIONS #11).
 
-Messages, in order of implementation:
+Methods (C→S): `initialize{protocol,client}` · `session.list` · `session.new` ·
+`session.resume{sessionId}` (reconnects a live turn's stream to the caller) ·
+`turn.submit{sessionId,text,idempotencyKey}` (accepted → completion via
+`turn.complete`; rejections surface as `turn.complete{reason:"error"}`) ·
+`turn.interrupt` · `state.snapshot{sessionId}`.
 
-| Direction | Message | Notes |
-|---|---|---|
-| C→S | `session.new` / `session.resume` | returns session id + replayed transcript |
-| C→S | `turn.submit` | user text or approved action; **idempotency key** required |
-| C→S | `turn.interrupt` | soft-interrupt: stop at next tool boundary, keep history |
-| C→S | `approval.respond` | answer a pending approval prompt |
-| S→C | `stream.delta` | token deltas, coalesced (≤ ~30/s) to protect TUI throughput |
-| S→C | `tool.event` | call started / finished (+ truncated preview of result) |
-| S→C | `approval.request` | opens the prompt; turn is suspended until respond |
-| S→C | `state.snapshot` | full serializable view; sent on connect and after gaps |
-| S→C | `turn.complete` | final text, usage, exit reason (done/interrupted/max-steps/error) |
+Notifications (S→C, broadcast to every attached connection):
+`stream.delta{text}` · `stream.reasoning{text}` · `tool.event{phase:start|done,
+name,argsPreview|resultPreview,durationMs,truncated}` · `compacted{evicted,kept}` ·
+`turn.complete{reason:done|interrupted|max_steps|error,error?,tokensIn,tokensOut,
+durationMs}`.
 
-Rules:
+Wire caps: any single text crossing IPC is capped at 8 KB (`CapPreview`) with a
+visible marker; full content lives in the session store (fetch via snapshot).
 
-1. **Snapshot, not log-replay.** The client renders `state.snapshot` and then applies
-   deltas. After any disconnect or sequence gap: resnapshot. Never "catch up" a GUI by
-   replaying events — it is the #1 source of ghost state in agent UIs.
-2. **Versioned day one.** `initialize` handshake exchanges `{protocol: 1}`. Unknown
-   server method → client ignores; unknown client method → server errors. Additive
-   evolution only; bump the number on breaking changes.
-3. **Every tool result that crosses IPC is size-capped** (e.g. 8 KB preview). Full text
-   lives in the session store; the UI fetches on demand (`tool.result` query).
+Reconnect model: the server owns all live state; connections are replaceable
+emitters. A turn submitted by client A keeps streaming to client B after A dies —
+B reconnects with `session.resume` of the same session and simply starts receiving
+the broadcast. Verified live (v0.3 ship criterion).
 
 ## 4. Data flow of one turn
 

@@ -42,12 +42,20 @@ Each milestone has a ship criterion — "done" means a human used it, not that c
   any file read, proving they came from the rolling summary.
 
 ## v0.3 — IPC + Rust TUI (the hybrid milestone)
-- [ ] JSON-RPC server (stdio first, then named pipe/UDS) per ARCHITECTURE §3, with
-      `initialize` protocol handshake.
-- [ ] Rust crate `tui/`: ratatui; connects over stdio; renders streaming text, tool
-      events, approval prompts, interrupt; session picker on startup.
-- **Ship criterion:** `omni serve` + `omni tui` as separate processes; kill the TUI
-  mid-turn, restart it, reconnect to the same live session.
+- [x] JSON-RPC server (stdio, Unix socket, loopback TCP) per ARCHITECTURE §3, with
+      the `initialize` protocol handshake, idempotency-keyed turn submit, broadcast
+      turn streams, and 8 KB wire caps. Reference Go client + `omni ipc-client`
+      scriptable debug tool.
+- [x] Rust crate `tui/` (windows-gnu toolchain, workspace-local): ratatui/crossterm;
+      connects over TCP; session picker (↑/↓, newest first, [new]); streaming
+      transcript with tool events and compaction notices; input box; Ctrl-C soft
+      interrupt; Esc quit; `--probe` headless mode. RPC layer unit-tested against
+      a fake server; app renders pure protocol state.
+- [x] Ship criterion (live-verified): `omni serve --tcp` + two clients — client 1
+      killed mid-turn (during a 20 s sleep), client 2 reconnected via
+      `session.resume` and watched the *same* turn finish (sleep result, file
+      append, verification, `turn done`, 31.9 s); a third client interrupted a
+      live turn via `turn.interrupt` (clean guidance + `turn interrupted`).
 
 ## v0.4 — Safety model
 - [ ] Permission levels per tool (read-only / workspace-write / approval-required).

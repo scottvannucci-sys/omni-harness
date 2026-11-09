@@ -284,7 +284,8 @@ func oneLine(s string) string {
 func serveCmd(args []string) error {
 	c := loadConfig()
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	socket := fs.String("socket", "", "listen on a Unix-domain socket instead of stdio")
+	socket := fs.String("socket", "", "listen on a Unix-domain socket (unix) instead of stdio")
+	tcpAddr := fs.String("tcp", "", "listen on a TCP address, e.g. 127.0.0.1:8421 (the Windows-viable local transport)")
 	model := fs.String("model", "", "override the model id")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -305,21 +306,26 @@ func serveCmd(args []string) error {
 	ctx, stop := signal.NotifyContext(stdctx.Background(), os.Interrupt)
 	defer stop()
 
-	if *socket == "" {
+	if *socket == "" && *tcpAddr == "" {
 		fmt.Fprintln(os.Stderr, "omni serve: speaking the omni JSON-RPC protocol on stdio (model "+m+")")
 		ipc.NewServer(os.Stdout, h).Serve(ctx, os.Stdin)
 		return nil
 	}
 
-	if err := os.Remove(*socket); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("could not clear old socket file: %v", err)
+	var ln net.Listener
+	if *tcpAddr != "" {
+		ln, err = net.Listen("tcp", *tcpAddr)
+	} else {
+		if err := os.Remove(*socket); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("could not clear old socket file: %v", err)
+		}
+		ln, err = net.Listen("unix", *socket)
 	}
-	ln, err := net.Listen("unix", *socket)
 	if err != nil {
-		return fmt.Errorf("could not listen on %s: %v", *socket, err)
+		return fmt.Errorf("could not listen: %v", err)
 	}
 	defer ln.Close()
-	fmt.Fprintf(os.Stderr, "omni serve: listening on %s (model %s)\n", *socket, m)
+	fmt.Fprintf(os.Stderr, "omni serve: listening on %s (model %s)\n", ln.Addr(), m)
 	go func() {
 		<-ctx.Done()
 		ln.Close()
@@ -345,11 +351,12 @@ func serveCmd(args []string) error {
 // surface for the wire format (and what the live tests drive).
 func ipcClientCmd(args []string) error {
 	fs := flag.NewFlagSet("ipc-client", flag.ExitOnError)
-	socket := fs.String("socket", "", "Unix-domain socket to connect to (default: stdio pipe of a spawned `omni serve`)")
+	socket := fs.String("socket", "", "Unix-domain socket to connect to")
+	tcpAddr := fs.String("tcp", "", "TCP address to connect to, e.g. 127.0.0.1:8421 (default: in-process server)")
 	script := fs.String("script", "", "semicolon-separated script: init | list | new | resume=<id> | submit=<text> | interrupt | snapshot | wait=<sec>")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	// implemented in ipc_client.go (kept short here)
-	return runIPCClient(*socket, *script)
+	return runIPCClient(*socket, *tcpAddr, *script)
 }

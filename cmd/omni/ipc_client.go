@@ -16,21 +16,29 @@ import (
 	"omni-harness/internal/ipc"
 )
 
-func runIPCClient(socket, script string) error {
+func runIPCClient(socket, tcpAddr, script string) error {
 	if strings.TrimSpace(script) == "" {
 		return fmt.Errorf("no script given — try -script \"init; new; submit=say hi\"")
 	}
 
 	var client *ipc.Client
 	var closer io.Closer
-	if socket != "" {
+	switch {
+	case tcpAddr != "":
+		conn, err := net.Dial("tcp", tcpAddr)
+		if err != nil {
+			return fmt.Errorf("could not connect to %s: %v", tcpAddr, err)
+		}
+		client = ipc.NewClient(conn, ipc.NewReader(conn))
+		closer = conn
+	case socket != "":
 		conn, err := net.Dial("unix", socket)
 		if err != nil {
 			return fmt.Errorf("could not connect to %s: %v", socket, err)
 		}
 		client = ipc.NewClient(conn, ipc.NewReader(conn))
 		closer = conn
-	} else {
+	default:
 		// in-process: wire the real server over pipes
 		c := loadConfig()
 		m, err := resolveModel(c)

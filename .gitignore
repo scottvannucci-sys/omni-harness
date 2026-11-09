@@ -3,3 +3,4 @@ dist/
 *.exe
 .omni/
 .toolchain/
+tui/target/
