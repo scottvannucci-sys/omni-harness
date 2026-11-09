@@ -90,11 +90,12 @@ func TestWriteFileReadGate(t *testing.T) {
 
 func TestWriteFileCreatesParents(t *testing.T) {
 	_, reg := testRegistry(t)
-	rel := filepath.Join("sub", "dir", "new.txt")
+	// forward slashes: backslashes would be invalid JSON escapes when embedded in args
+	rel := "sub/dir/new.txt"
 	if _, err := mustTool(t, reg, "write_file").Exec(context.Background(), json.RawMessage(`{"path":"`+rel+`","content":"hi"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(reg.Env().WorkDir, rel)); err != nil {
+	if _, err := os.Stat(filepath.Join(reg.Env().WorkDir, "sub", "dir", "new.txt")); err != nil {
 		t.Fatalf("file not created: %v", err)
 	}
 }

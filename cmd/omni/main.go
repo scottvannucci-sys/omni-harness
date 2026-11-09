@@ -271,9 +271,9 @@ func modelsCmd(args []string) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	var list struct {
 		Data []struct {
-			ID             string `json:"id"`
-			ContextLength  int    `json:"context_length"`
-			OwnedBy        string `json:"owned_by"`
+			ID            string `json:"id"`
+			ContextLength int    `json:"context_length"`
+			OwnedBy       string `json:"owned_by"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &list); err != nil {

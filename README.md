@@ -51,11 +51,12 @@ That is why the plan below sequences the protocol before either UI.
 
 ## Status
 
-**v0.0 implemented** (see docs/ROADMAP.md): OpenAI-dialect provider adapter (vLLM / LM
-Studio / tensorfold-compatible, streaming + tool calls + reasoning passthrough),
-scripted fake provider, agent engine, builtin tools (`read_file`, `write_file`,
-`run_command`), JSONL session store, headless CLI, and unit tests. Awaiting first
-compile on a machine with Go installed.
+**v0.0 implemented and verified** (see docs/ROADMAP.md): OpenAI-dialect provider adapter
+(streaming + tool calls + reasoning passthrough), scripted fake provider, agent engine,
+builtin tools (`read_file`, `write_file`, `run_command`), JSONL session store, headless
+CLI, and unit tests. `go test ./...`, `go vet`, and `gofmt` are all clean, and the first
+live end-to-end task (write → read → verify against GLM-5.3-Flash at an OpenAI-dialect
+endpoint) completed in 8.8s with a saved transcript.
 
 ## Quickstart
 

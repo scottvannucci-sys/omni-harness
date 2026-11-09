@@ -17,10 +17,10 @@ import (
 
 // Session is one conversation: an open JSONL file plus its in-memory history.
 type Session struct {
-	ID        string
-	Messages  []provider.Message
-	TotalIn   int
-	TotalOut  int
+	ID       string
+	Messages []provider.Message
+	TotalIn  int
+	TotalOut int
 
 	path string
 	file *os.File

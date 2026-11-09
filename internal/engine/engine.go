@@ -24,7 +24,7 @@ var (
 
 // Config bounds one engine instance.
 type Config struct {
-	MaxSteps         int // default 25
+	MaxSteps           int // default 25
 	MaxToolOutputBytes int
 }
 

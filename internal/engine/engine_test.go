@@ -16,10 +16,10 @@ import (
 
 type nilListener struct{}
 
-func (nilListener) Delta(string)                                 {}
-func (nilListener) Reasoning(string)                             {}
-func (nilListener) ToolStart(provider.ToolCall)                  {}
-func (nilListener) ToolResult(provider.ToolCall, string, int64)  {}
+func (nilListener) Delta(string)                                {}
+func (nilListener) Reasoning(string)                            {}
+func (nilListener) ToolStart(provider.ToolCall)                 {}
+func (nilListener) ToolResult(provider.ToolCall, string, int64) {}
 
 func newEngine(t *testing.T, p provider.Provider, cfg Config) (*Engine, *session.Session) {
 	t.Helper()
