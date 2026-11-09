@@ -107,6 +107,10 @@ func (f *fakeHandler) Interrupt() (bool, *RPCError) {
 	return true, nil
 }
 
+func (f *fakeHandler) ApprovalRespond(decision string) (bool, *RPCError) {
+	return false, nil // not exercised by the protocol tests
+}
+
 func (f *fakeHandler) Snapshot(id string) (Snapshot, *RPCError) {
 	content, capped := CapPreview(strings.Repeat("r", PreviewCap+100))
 	return Snapshot{SessionID: id, Messages: []SnapshotMessage{

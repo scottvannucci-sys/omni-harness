@@ -38,6 +38,11 @@ type serveHandler struct {
 	activeRunning bool
 	turnStart     time.Time
 
+	// approval flow (v0.4): at most one pending request; responses race
+	// with turn cancellation
+	approvalPending bool
+	approvalChan    chan engine.Decision
+
 	emitters []ipc.Emitter // every attached connection sees the turn stream
 }
 
@@ -62,7 +67,41 @@ func newServeHandler(c cfg) (*serveHandler, error) {
 	return h, nil
 }
 
-// listener bridges engine stream events to the current turn's emitter.
+// serveApprover marks serveHandler as an engine.Approver over the protocol.
+// RequestApproval broadcasts approval.request and waits for approval.respond
+// (or turn interrupt/cancel).
+func (h *serveHandler) RequestApproval(ctx stdctx.Context, req engine.ApprovalRequest) (engine.Decision, error) {
+	h.mu.Lock()
+	if h.approvalPending {
+		h.mu.Unlock()
+		return engine.Deny, fmt.Errorf("another approval is pending")
+	}
+	ch := make(chan engine.Decision, 1)
+	h.approvalChan = ch
+	h.approvalPending = true
+	es := append([]ipc.Emitter(nil), h.emitters...)
+	h.mu.Unlock()
+
+	params := map[string]any{"tool": req.Tool, "summary": req.Summary}
+	for _, e := range es {
+		e.Emit(ipc.NotifyApprovalRequest, params)
+	}
+
+	select {
+	case dec, ok := <-ch:
+		if !ok { // closed by Interrupt
+			return engine.Deny, fmt.Errorf("turn interrupted while awaiting approval")
+		}
+		return dec, nil
+	case <-ctx.Done():
+		h.mu.Lock()
+		h.approvalChan = nil
+		h.approvalPending = false
+		h.mu.Unlock()
+		return "", ctx.Err()
+	}
+}
+
 type serveListener struct{ h *serveHandler }
 
 func (l serveListener) Delta(text string) {
@@ -81,6 +120,10 @@ func (l serveListener) ToolResult(_ provider.ToolCall, result string, durMS int6
 func (l serveListener) Compacted(evicted, kept int) {
 	l.h.emitTurn(ipc.NotifyCompacted, map[string]any{"evicted": evicted, "kept": kept})
 }
+
+// ApprovalRequested is a no-op here: the notification is emitted by the
+// serveHandler approver with full request details.
+func (l serveListener) ApprovalRequested(tool, args string) {}
 
 // ---- ipc.Handler ----
 
@@ -134,6 +177,13 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 		// reconnect: the new client is attached already (Serve) and will
 		// receive subsequent turn notifications via broadcast
 		_ = caller
+	}
+	// a fresh attach (or resume) may have missed an approval request
+	h.mu.Lock()
+	pending := h.approvalPending
+	h.mu.Unlock()
+	if pending && caller != nil {
+		caller.Emit(ipc.NotifyApprovalRequest, map[string]string{"status": "pending"})
 	}
 	if h.sess != nil && h.sess.ID != id {
 		h.sess.Close()
@@ -209,6 +259,35 @@ func (h *serveHandler) Interrupt() (bool, *ipc.RPCError) {
 		return false, nil
 	}
 	cancel()
+	// an approval that can no longer be answered must not wedge the turn
+	h.mu.Lock()
+	if ch := h.approvalChan; ch != nil {
+		close(ch)
+		h.approvalChan = nil
+		h.approvalPending = false
+	}
+	h.mu.Unlock()
+	return true, nil
+}
+
+// ApprovalRespond answers the pending approval request.
+func (h *serveHandler) ApprovalRespond(decision string) (bool, *ipc.RPCError) {
+	h.mu.Lock()
+	ch := h.approvalChan
+	h.approvalChan = nil
+	h.approvalPending = false
+	h.mu.Unlock()
+	if ch == nil {
+		return false, nil
+	}
+	switch decision {
+	case "allow_once":
+		ch <- engine.AllowOnce
+	case "allow_session":
+		ch <- engine.AllowSession
+	case "deny":
+		ch <- engine.Deny
+	}
 	return true, nil
 }
 
@@ -303,6 +382,7 @@ func serveCmd(args []string) error {
 	if err != nil {
 		return err
 	}
+	h.engine.SetApprover(h) // approvals ride the protocol
 	ctx, stop := signal.NotifyContext(stdctx.Background(), os.Interrupt)
 	defer stop()
 

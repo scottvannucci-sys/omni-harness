@@ -46,6 +46,8 @@ type Listener interface {
 	// Compacted reports an auto-compaction event: evicted messages were
 	// replaced by a rolling summary and kept messages.
 	Compacted(evicted, kept int)
+	// ApprovalRequested reports that a tool is waiting for a human decision.
+	ApprovalRequested(tool, argsSummary string)
 }
 
 // Engine runs turns against a provider with a tool registry.
@@ -60,6 +62,11 @@ type Engine struct {
 	reserveOutput int
 	summarizer    Summarizer
 	cal           calibrator
+
+	// safety (v0.4); see approval.go — nil approver means headless
+	// default-deny for approval-required tools
+	approver Approver
+	grants   map[string]bool
 }
 
 // Run executes one user turn to completion. Every message the model will
@@ -168,11 +175,28 @@ func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event, sent 
 	return msg, fmt.Errorf("%w: provider stream ended unexpectedly", ErrCutStream)
 }
 
-// execCall runs one tool call and appends its tool-result message.
+// execCall runs one tool call and appends its tool-result message. The
+// safety gate may replace execution with a guidance denial (deny-list,
+// declined approval, headless default-deny); the transcript always records
+// the outcome the model sees.
 func (e *Engine) execCall(ctx stdctx.Context, sess *session.Session, call provider.ToolCall) error {
 	if call.ID == "" {
 		call.ID = fmt.Sprintf("call_%d", time.Now().UnixNano())
 	}
+
+	if guidance, blocked := e.policyGate(ctx, call); blocked {
+		if e.L != nil {
+			e.L.ToolResult(call, guidance, 0)
+		}
+		return sess.Append(provider.Message{
+			Role:       provider.RoleTool,
+			Content:    guidance,
+			ToolCallID: call.ID,
+			ToolName:   call.Name,
+			Meta:       &provider.Meta{At: time.Now(), Denied: true},
+		})
+	}
+
 	if e.L != nil {
 		e.L.ToolStart(call)
 	}

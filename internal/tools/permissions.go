@@ -1,0 +1,179 @@
+package tools
+
+// Permission model (ROADMAP v0.4, docs/specs/safety.md):
+//   ReadOnly        — always allowed (read_file)
+//   WorkspaceWrite  — allowed inside the workspace, hard-denied outside
+//                     (write_file; confinement enforced by Constrain)
+//   ApprovalRequired — needs a human decision before execution (run_command),
+//                     after the deny-list gate (dangerous commands are denied
+//                     outright, without asking).
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+)
+
+// Permission classifies how a tool may run.
+type Permission int
+
+const (
+	PermReadOnly Permission = iota
+	PermWorkspaceWrite
+	PermApprovalRequired
+)
+
+func (p Permission) String() string {
+	switch p {
+	case PermReadOnly:
+		return "read-only"
+	case PermWorkspaceWrite:
+		return "workspace-write"
+	default:
+		return "approval-required"
+	}
+}
+
+// Permissioned is implemented by tools that declare a level; tools without
+// it default to ApprovalRequired (fail-closed).
+type Permissioned interface{ PermLevel() Permission }
+
+// PermissionFor returns the declared level, failing closed.
+func PermissionFor(t Tool) Permission {
+	if p, ok := t.(Permissioned); ok {
+		return p.PermLevel()
+	}
+	return PermApprovalRequired
+}
+
+// ---- workspace confinement ----
+
+// resolveExisting resolves symlinks along the deepest existing prefix of
+// path (EvalSymlinks fails on non-existent tails; escapes can hide there).
+func resolveExisting(path string) string {
+	p := path
+	for {
+		if _, err := os.Lstat(p); err == nil {
+			break
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return path // nothing exists; nothing to resolve
+		}
+		p = parent
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return path
+	}
+	rel, err := filepath.Rel(p, path)
+	if err != nil {
+		return path
+	}
+	return filepath.Join(real, rel)
+}
+
+func sameDir(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// Constrain resolves p against the workspace and refuses any escape —
+// including via symlinks that point outside. Returned errors are guidance.
+func (e *Env) Constrain(p string) (string, error) {
+	if p == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	abs := p
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(e.WorkDir, abs)
+	}
+	abs = filepath.Clean(abs)
+
+	workReal := resolveExisting(e.WorkDir)
+	target := resolveExisting(abs)
+
+	rel, err := filepath.Rel(workReal, target)
+	if err != nil {
+		return "", fmt.Errorf("could not evaluate %q against the workspace: %v — use a path inside the workspace", p, err)
+	}
+	inside := rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
+	// equal paths whose only difference is case/symlink spelling are still inside
+	if !inside && !sameDir(workReal, target) {
+		return "", fmt.Errorf("%s is outside the workspace (%s) — writes are confined to the workspace; ask the user to move the target or work inside it", p, e.WorkDir)
+	}
+	return abs, nil
+}
+
+// ---- command deny-list ----
+
+// defaultDenyPatterns are the permanently off-limits command shapes: bare
+// roots and system-critical destroys. They are always active; config adds
+// more (DECISIONS #12). Workspace-local destructive commands are NOT listed
+// here — those go through the approval flow, where a human can judge them.
+var defaultDenyPatterns = []string{
+	`(?i)\brm\s+(-[a-z]*[rf][a-z]*\s+)+/(\s|$)`,            // rm -rf / and variants
+	`(?i)\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+/(?:[a-z]+\s*)*$`, // rm -fr /etc etc. (bare root FS)
+	`(?i)remove-item\s+.*-recurse.*(-force).*\bc:\\`,       // PowerShell recurse-force on C:\
+	`(?i)remove-item\s+.*\bc:\\(\s|$)`,                     // Remove-Item C:\ root
+	`(?i)\bdel\s+/[fsq]*\s*/[fsq]*\s+c:\\`,                 // del /f /s /q C:\
+	`(?i)\brd\s+/s\s+/q\s+c:\\`,                            // rd /s /q C:\
+	`(?i)\bformat\s+[a-z]:`,                                // format C:
+	`(?i)\bmkfs(\.\w+)?\b`,                                 // mkfs.*
+	`(?i)\b(shutdown|reboot|poweroff)\b`,                   // host power control
+	`(?i)\b:(){ :\|:& };:\b`,                               // fork bomb
+	`(?i)\bmount\s+-o\s+remount,rw\s+/\s`,                  // remount root
+	`(?i)\bdd\s+.*\bof=/dev/(sd|nvme|hd)`,                  // raw disk writes
+	`(?i)\bchmod\s+-r\s+000\s+/`,                           // root lockout
+	`(?i)\bmachine\s+/?\bshutdown\b`,                       // stray remote shutdown
+}
+
+// DenyList matches commands against configured + default patterns.
+type DenyList struct {
+	patterns []*regexp.Regexp
+}
+
+// NewDenyList compiles the defaults plus any user patterns. User patterns
+// are matched case-insensitively (wrapped with (?i)); invalid ones are
+// reported as errors so config typos surface at startup, not mid-turn.
+func NewDenyList(userPatterns []string) (*DenyList, error) {
+	d := &DenyList{}
+	for _, p := range defaultDenyPatterns {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid built-in deny pattern %q: %v", p, err)
+		}
+		d.patterns = append(d.patterns, re)
+	}
+	for _, p := range userPatterns {
+		re, err := regexp.Compile("(?i)" + p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid command_deny_patterns entry %q: %v", p, err)
+		}
+		d.patterns = append(d.patterns, re)
+	}
+	return d, nil
+}
+
+// Match returns the first matching pattern, if any.
+func (d *DenyList) Match(command string) (string, bool) {
+	for _, re := range d.patterns {
+		if re.MatchString(command) {
+			return re.String(), true
+		}
+	}
+	return "", false
+}
+
+// DenialGuidance is the guidance text for a deny-list stop — the model
+// should understand what happened and adapt, not retry the same call.
+func DenialGuidance(command, pattern string) string {
+	return fmt.Sprintf(
+		"Error: refused — the command %q matches the safety deny-list (%q). Destructive system-level commands are not permitted. If the task can be done with a narrower, workspace-local action (for example removing a specific build directory), propose that instead.",
+		command, pattern)
+}

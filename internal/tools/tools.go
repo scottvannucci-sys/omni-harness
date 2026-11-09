@@ -16,6 +16,8 @@ type Env struct {
 	WorkDir        string // relative tool paths resolve against this
 	MaxOutputBytes int    // hard cap applied by the engine; tools also self-cap
 
+	deny *DenyList // command deny-list (set via SetDenyList)
+
 	mu        sync.Mutex
 	readFiles map[string]struct{} // absolute paths read this session (write_file gate)
 }
@@ -23,6 +25,12 @@ type Env struct {
 func NewEnv(workDir string, maxOutputBytes int) *Env {
 	return &Env{WorkDir: workDir, MaxOutputBytes: maxOutputBytes, readFiles: map[string]struct{}{}}
 }
+
+// SetDenyList installs the command deny-list (nil = deny nothing at this gate).
+func (e *Env) SetDenyList(d *DenyList) { e.deny = d }
+
+// DenyList returns the installed deny-list (nil-safe).
+func (e *Env) DenyList() *DenyList { return e.deny }
 
 func (e *Env) MarkRead(absPath string) {
 	e.mu.Lock()

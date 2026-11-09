@@ -11,11 +11,14 @@ import (
 )
 
 // WriteFile creates or replaces a file. Replacing a file that was not read
-// this session is refused with guidance — the read-before-write rule lives
-// in the harness, not in the model's goodwill.
+// this session is refused with guidance, and the target path must stay
+// inside the workspace (symlink escapes included) — both refusals are
+// guidance, never crashes (ROADMAP v0.4).
 type WriteFile struct{ env *Env }
 
 func NewWriteFile(env *Env) WriteFile { return WriteFile{env: env} }
+
+func (WriteFile) PermLevel() Permission { return PermWorkspaceWrite }
 
 type writeFileArgs struct {
 	Path    string `json:"path"`
@@ -47,13 +50,9 @@ func (t WriteFile) Exec(ctx context.Context, raw json.RawMessage) (string, error
 	if a.Path == "" {
 		return "", fmt.Errorf(`write_file requires "path"`)
 	}
-	path := a.Path
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(t.env.WorkDir, path)
-	}
-	abs, err := filepath.Abs(path)
+	abs, err := t.env.Constrain(a.Path)
 	if err != nil {
-		return "", fmt.Errorf("write_file: could not resolve %q: %v", a.Path, err)
+		return "", fmt.Errorf("write_file: %v", err)
 	}
 
 	if _, err := os.Stat(abs); err == nil && !t.env.WasRead(abs) {

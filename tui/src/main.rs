@@ -106,6 +106,14 @@ fn run_tui(
                             return Ok(());
                         }
                     }
+                    // while an approval is pending, y/a/n answer it and
+                    // everything else is ignored (Ctrl-C still interrupts)
+                    _ if app.approval.is_some() => match k.code {
+                        KeyCode::Char('y') => app.respond_approval("allow_once"),
+                        KeyCode::Char('a') => app.respond_approval("allow_session"),
+                        KeyCode::Char('n') => app.respond_approval("deny"),
+                        _ => {}
+                    },
                     (KeyCode::Esc, _) => return Ok(()),
                     (KeyCode::Enter, _) => {
                         if let Err(e) = app.submit() {

@@ -141,3 +141,69 @@ func TestInvalidArgsAreGuidance(t *testing.T) {
 		t.Fatalf("schema violations must return guidance, got: %v", err)
 	}
 }
+
+func TestConstrainRefusesOutsideWorkspace(t *testing.T) {
+	env := NewEnv(t.TempDir(), 4096)
+	outside := filepath.Join(t.TempDir(), "elsewhere.txt")
+	_, err := env.Constrain(outside)
+	if err == nil || !strings.Contains(err.Error(), "outside the workspace") {
+		t.Fatalf("outside path must be refused, got: %v", err)
+	}
+	// relative traversal out is also refused
+	_, err = env.Constrain("../escape.txt")
+	if err == nil || !strings.Contains(err.Error(), "outside the workspace") {
+		t.Fatalf("traversal escape must be refused, got: %v", err)
+	}
+	// inside paths resolve cleanly
+	abs, err := env.Constrain("ok.txt")
+	if err != nil {
+		t.Fatalf("inside path refused: %v", err)
+	}
+	if !filepath.IsAbs(abs) {
+		t.Fatalf("Constrain must return an absolute path, got %q", abs)
+	}
+}
+
+func TestConstrainSymlinkEscape(t *testing.T) {
+	work := t.TempDir()
+	outsideDir := t.TempDir()
+	env := NewEnv(work, 4096)
+
+	link := filepath.Join(work, "sneaky")
+	if err := os.Symlink(outsideDir, link); err != nil {
+		t.Skipf("symlink creation not permitted here: %v", err)
+	}
+	_, err := env.Constrain(filepath.Join("sneaky", "file.txt"))
+	if err == nil || !strings.Contains(err.Error(), "outside the workspace") {
+		t.Fatalf("symlink escape must be refused, got: %v", err)
+	}
+}
+
+func TestWriteFileConfined(t *testing.T) {
+	_, reg := testRegistry(t)
+	outside := filepath.Join(t.TempDir(), "elsewhere.txt")
+	_, err := mustTool(t, reg, "write_file").Exec(context.Background(),
+		json.RawMessage(`{"path":"`+filepath.ToSlash(outside)+`","content":"no"}`))
+	if err == nil || !strings.Contains(err.Error(), "outside the workspace") {
+		t.Fatalf("write outside workspace must be refused with guidance, got: %v", err)
+	}
+}
+
+func TestDenyListMatching(t *testing.T) {
+	dl, err := NewDenyList([]string{`definitely-bad\.exe`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hit := dl.Match("rm -rf /"); !hit {
+		t.Fatal("bare rm -rf / must match defaults")
+	}
+	if _, hit := dl.Match("echo hello"); hit {
+		t.Fatal("harmless command must not match")
+	}
+	if _, hit := dl.Match("run Definitely-Bad.EXE --now"); !hit {
+		t.Fatal("user pattern must match case-insensitively")
+	}
+	if _, err := NewDenyList([]string{"([bad"}); err == nil {
+		t.Fatal("invalid pattern must error at construction")
+	}
+}

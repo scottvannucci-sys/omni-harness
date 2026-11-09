@@ -65,6 +65,14 @@ type TurnInterruptResult struct {
 	Interrupting bool `json:"interrupting"`
 }
 
+type ApprovalRespondParams struct {
+	Decision string `json:"decision"`
+}
+
+type ApprovalRespondResult struct {
+	Delivered bool `json:"delivered"`
+}
+
 type StateSnapshotParams struct {
 	SessionID string `json:"sessionId"`
 }
@@ -114,6 +122,9 @@ type Handler interface {
 	SubmitTurn(p TurnSubmitParams) *RPCError
 	Interrupt() (bool, *RPCError)
 	Snapshot(sessionID string) (Snapshot, *RPCError)
+	// ApprovalRespond answers a pending approval.request; reports whether
+	// a request was actually waiting.
+	ApprovalRespond(decision string) (bool, *RPCError)
 	Attach(e Emitter)
 	Detach(e Emitter)
 }
@@ -238,6 +249,20 @@ func (s *Server) dispatch(req *Request) {
 		}()
 	case MethodTurnInterrupt:
 		res, rpcErr := s.h.Interrupt()
+		respond(res, rpcErr)
+	case MethodApprovalRespond:
+		var p ApprovalRespondParams
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.Decision == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "decision required (allow_once | allow_session | deny)"})
+			return
+		}
+		switch p.Decision {
+		case "allow_once", "allow_session", "deny":
+		default:
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "unknown decision: " + p.Decision})
+			return
+		}
+		res, rpcErr := s.h.ApprovalRespond(p.Decision)
 		respond(res, rpcErr)
 	case MethodStateSnapshot:
 		var p StateSnapshotParams

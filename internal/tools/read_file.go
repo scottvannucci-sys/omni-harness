@@ -13,9 +13,13 @@ import (
 
 // ReadFile returns numbered file lines, windowed by offset/limit. Line
 // numbers give the model stable coordinates for later edits.
+// Reads are not workspace-confined (v0.4): seeing context outside the
+// workspace is safe; writes are what confinement protects.
 type ReadFile struct{ env *Env }
 
 func NewReadFile(env *Env) ReadFile { return ReadFile{env: env} }
+
+func (ReadFile) PermLevel() Permission { return PermReadOnly }
 
 type readFileArgs struct {
 	Path   string `json:"path"`

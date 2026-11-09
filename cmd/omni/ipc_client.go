@@ -107,6 +107,9 @@ func runIPCClient(socket, tcpAddr, script string) error {
 		case "interrupt":
 			res, rpcErr := client.Call(ipc.MethodTurnInterrupt, map[string]any{})
 			report(res, rpcErr, &failed)
+		case "approve":
+			res, rpcErr := client.Call(ipc.MethodApprovalRespond, ipc.ApprovalRespondParams{Decision: arg})
+			report(res, rpcErr, &failed)
 		case "snapshot":
 			if sessionID == "" {
 				fmt.Println("error: no open session")
@@ -202,6 +205,18 @@ func printNotification(f ipc.Frame) {
 		var o ipc.TurnOutcome
 		json.Unmarshal(f.Params, &o)
 		fmt.Printf("\n▸ turn %s (%d/%d tokens, %dms)\n", o.Reason, o.TokensIn, o.TokensOut, o.DurationMS)
+	case ipc.NotifyApprovalRequest:
+		var p struct {
+			Tool    string `json:"tool"`
+			Summary string `json:"summary"`
+			Status  string `json:"status"`
+		}
+		json.Unmarshal(f.Params, &p)
+		if p.Status == "pending" {
+			fmt.Println("\n▸ approval still pending (respond with approve=<allow_once|allow_session|deny>)")
+		} else {
+			fmt.Printf("\n▸ approval requested: %s %s\n  (respond from another client: ipc-client -tcp <addr> -script \"approve=allow_once\")\n", p.Tool, p.Summary)
+		}
 	}
 }
 

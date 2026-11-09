@@ -56,6 +56,10 @@ func (l *cliListener) Compacted(evicted, kept int) {
 	fmt.Fprintf(l.w, "\n▸ context compacted: %d messages folded into a rolling summary, %d kept\n", evicted, kept)
 }
 
+// ApprovalRequested is a no-op in the CLI: the approver renders the
+// decision prompt itself.
+func (l *cliListener) ApprovalRequested(tool, args string) {}
+
 func previewArgs(raw json.RawMessage) string {
 	s := strings.Join(strings.Fields(string(raw)), " ")
 	if len(s) > 140 {

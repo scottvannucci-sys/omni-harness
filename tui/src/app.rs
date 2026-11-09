@@ -23,6 +23,8 @@ pub struct App {
     pub status: String,
     pub turn_running: bool,
     pub scroll: u16,
+    /// pending approval: (tool, args summary) — y/a/n keys answer it
+    pub approval: Option<(String, String)>,
     stream_buf: String,
 }
 
@@ -85,6 +87,7 @@ impl App {
             status: "idle".into(),
             turn_running: false,
             scroll: 0,
+            approval: None,
             stream_buf: String::new(),
         }
     }
@@ -172,6 +175,7 @@ impl App {
                     Notif::TurnComplete { reason, error } => {
                         self.close_stream();
                         self.turn_running = false;
+                        self.approval = None;
                         self.status = match (&reason[..], &error) {
                             ("done", _) => "idle".into(),
                             ("interrupted", _) => "interrupted — history kept".into(),
@@ -179,6 +183,16 @@ impl App {
                             (_, Some(e)) => format!("error: {e}"),
                             (r, _) => format!("ended: {r}"),
                         };
+                    }
+                    Notif::ApprovalRequest { tool, summary, pending } => {
+                        if pending {
+                            // reconnect notice without details: the server will
+                            // re-broadcast with details if one is truly waiting
+                            self.push("▸", "an approval is pending on the server", true);
+                        } else {
+                            self.approval = Some((tool.clone(), summary.clone()));
+                            self.push("▸", &format!("approval needed: {tool} {summary} — [y] once, [a] session, [n] deny"), false);
+                        }
                     }
                     Notif::Unknown(m) => {
                         self.push("▸", &format!("(unhandled notification: {m})"), true);
@@ -202,6 +216,22 @@ impl App {
         self.status = "running… (Ctrl-C to interrupt)".into();
         Ok(())
     }
+
+    /// Answer the pending approval (allow_once | allow_session | deny).
+    pub fn respond_approval(&mut self, decision: &str) {
+        if self.approval.is_none() {
+            return;
+        }
+        match self.client.approval_respond(decision) {
+            Ok(true) => self.push("▸", &format!("approval: {decision}"), true),
+            Ok(false) => {
+                self.push("▸", "no approval was pending", true);
+                self.approval = None;
+            }
+            Err(e) => self.push("▸", &format!("approval failed: {e}"), true),
+        }
+        self.approval = None;
+    }
 }
 
 /// One full-frame render.
@@ -224,14 +254,19 @@ pub fn render(t: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> std:
             Span::styled(" you › ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
             Span::raw(app.input.clone()),
         ]);
-        let input = Paragraph::new(input_line).block(
-            Block::default()
-                .borders(Borders::TOP)
-                .title(Span::styled(
-                    format!(" {} · {} ", app.model, app.status),
-                    Style::default().fg(Color::DarkGray),
-                )),
-        );
+        let title = if let Some((tool, summary)) = &app.approval {
+            Span::styled(
+                format!(" ⚠ APPROVAL {tool} {summary} — [y] once  [a] session  [n] deny "),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                format!(" {} · {} ", app.model, app.status),
+                Style::default().fg(Color::DarkGray),
+            )
+        };
+        let input = Paragraph::new(input_line)
+            .block(Block::default().borders(Borders::TOP).title(title));
         f.render_widget(input, chunks[1]);
     })?;
     Ok(())

@@ -1,0 +1,130 @@
+package engine
+
+// Approval flow (ROADMAP v0.4, docs/specs/safety.md): approval-required
+// tools suspend the turn until a human decides. The deny-list runs first
+// (absolute), then session grants, then the Approver; headless runs without
+// an approver refuse with guidance. Every refusal is a guidance tool result
+// so the transcript stays recoverable and provider-valid (the tool message
+// must exist for the assistant's tool_call).
+
+import (
+	stdctx "context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"omni-harness/internal/provider"
+	"omni-harness/internal/tools"
+)
+
+// Decision is a human's answer to an approval request.
+type Decision string
+
+const (
+	AllowOnce    Decision = "allow_once"
+	AllowSession Decision = "allow_session"
+	Deny         Decision = "deny"
+)
+
+// ApprovalRequest describes the action awaiting a decision.
+type ApprovalRequest struct {
+	Tool    string
+	Summary string // one-line args preview
+}
+
+// Approver suspends the turn and returns a human decision. Implementations
+// must honor ctx cancellation (interrupt while waiting).
+type Approver interface {
+	RequestApproval(ctx stdctx.Context, req ApprovalRequest) (Decision, error)
+}
+
+// autoApprover approves everything that reaches it (the deny-list has
+// already run). Used for `omni run --auto-approve`.
+type autoApprover struct{}
+
+func (autoApprover) RequestApproval(stdctx.Context, ApprovalRequest) (Decision, error) {
+	return AllowOnce, nil
+}
+
+// SetApprover installs the human-decision hook; nil keeps headless
+// default-deny. SetAutoApprove bypasses asking (deny-list still applies).
+func (e *Engine) SetApprover(a Approver) { e.approver = a }
+func (e *Engine) SetAutoApprove()        { e.approver = autoApprover{} }
+
+// ClearGrants drops allow-for-session grants (new/resumed session).
+func (e *Engine) ClearGrants() { e.grants = map[string]bool{} }
+
+// headlessDenial is the default refusal when no approver exists.
+const headlessDenial = "Error: this action requires user approval, but no approver is available in headless mode — " +
+	"run `omni chat` or `omni serve` to decide interactively, or restart `omni run` with -auto-approve to allow commands without asking."
+
+// policyGate decides whether a call may proceed. When the second return is
+// true, the first value is the guidance text to record as the tool result
+// (denied / refused) and the tool must not execute.
+func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string, bool) {
+	tool, ok := e.Tools.Get(call.Name)
+	if !ok {
+		return "", false // unknown-tool guidance handled by dispatch
+	}
+	if tools.PermissionFor(tool) != tools.PermApprovalRequired {
+		return "", false // read-only / workspace-write tools self-police
+	}
+
+	// 1. deny-list is absolute (runs even with grants or auto-approve)
+	if cmd := commandOf(call); cmd != "" {
+		if d := e.Tools.Env().DenyList(); d != nil {
+			if pat, hit := d.Match(cmd); hit {
+				return tools.DenialGuidance(cmd, pat), true
+			}
+		}
+	}
+
+	// 2. session grants
+	if e.grants[call.Name] {
+		return "", false
+	}
+
+	// 3. headless default-deny
+	if e.approver == nil {
+		return headlessDenial, true
+	}
+
+	// 4. ask the human (turn suspends here)
+	if e.L != nil {
+		e.L.ApprovalRequested(call.Name, argSummary(call))
+	}
+	dec, err := e.approver.RequestApproval(ctx, ApprovalRequest{Tool: call.Name, Summary: argSummary(call)})
+	switch {
+	case err != nil:
+		return "Error: the turn was interrupted while awaiting approval — the action was NOT executed.", true
+	case dec == AllowSession:
+		if e.grants == nil {
+			e.grants = map[string]bool{}
+		}
+		e.grants[call.Name] = true
+		return "", false
+	case dec == AllowOnce:
+		return "", false
+	default: // deny, or any unrecognized answer
+		return fmt.Sprintf("Error: the user declined this action (%s %s) — do not retry it; ask how they would like to proceed or choose a different approach.", call.Name, argSummary(call)), true
+	}
+}
+
+// commandOf extracts the command field from run_command-style arguments.
+func commandOf(call provider.ToolCall) string {
+	var a struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(call.Args, &a) != nil {
+		return ""
+	}
+	return a.Command
+}
+
+func argSummary(call provider.ToolCall) string {
+	s := strings.Join(strings.Fields(string(call.Args)), " ")
+	if len(s) > 200 {
+		s = s[:200] + "…"
+	}
+	return s
+}

@@ -19,13 +19,14 @@ const ProtocolVersion = 1
 
 // Client→server methods.
 const (
-	MethodInitialize    = "initialize"
-	MethodSessionList   = "session.list"
-	MethodSessionNew    = "session.new"
-	MethodSessionResume = "session.resume"
-	MethodTurnSubmit    = "turn.submit"
-	MethodTurnInterrupt = "turn.interrupt"
-	MethodStateSnapshot = "state.snapshot"
+	MethodInitialize      = "initialize"
+	MethodSessionList     = "session.list"
+	MethodSessionNew      = "session.new"
+	MethodSessionResume   = "session.resume"
+	MethodTurnSubmit      = "turn.submit"
+	MethodTurnInterrupt   = "turn.interrupt"
+	MethodStateSnapshot   = "state.snapshot"
+	MethodApprovalRespond = "approval.respond"
 )
 
 // Server→client notifications.
@@ -35,6 +36,7 @@ const (
 	NotifyToolEvent       = "tool.event"
 	NotifyCompacted       = "compacted"
 	NotifyTurnComplete    = "turn.complete"
+	NotifyApprovalRequest = "approval.request"
 )
 
 // JSON-RPC error codes used by this server.

@@ -56,6 +56,7 @@ func TestInterruptAtToolBoundary(t *testing.T) {
 		{ToolCalls: []provider.ToolCall{call("c1", "block", "{}")}},
 	}}
 	eng := &Engine{Provider: f, Tools: reg, Cfg: Config{MaxSteps: 5, MaxToolOutputBytes: 4096}, L: nilListener{}}
+	eng.SetAutoApprove() // the interrupt test cares about cancellation, not approval policy
 	sess := newSession(t)
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -38,10 +38,13 @@ func chatCmd(args []string) error {
 	if err != nil {
 		workDir = "."
 	}
+	reader := bufio.NewReader(os.Stdin) // shared by the prompt loop and approvals
 	eng, err := newEngineFor(c, workDir, *steps)
 	if err != nil {
 		return err
 	}
+	eng.SetApprover(stdinApprover{reader: reader})
+	eng.ClearGrants() // fresh session grants per chat invocation
 
 	sess, err := openSession(c.sessionsDir, *resumeID)
 	if err != nil {
@@ -56,7 +59,6 @@ func chatCmd(args []string) error {
 	fmt.Printf("omni chat — %s @ %s\nsession %s — /help for commands, Ctrl-C interrupts the current turn (twice at the prompt exits)\n\n",
 		model, c.BaseURL, sess.ID)
 
-	reader := bufio.NewReader(os.Stdin)
 	for {
 		fmt.Print("you › ")
 		lineCh := make(chan string, 1)
@@ -133,6 +135,38 @@ func chatCmd(args []string) error {
 		default:
 			fmt.Println("▸ " + runErr.Error())
 		}
+	}
+}
+
+// stdinApprover asks the human at the terminal. It honors ctx cancellation
+// (interrupt while waiting); the abandoned line-reader goroutine may consume
+// one later prompt line, which the REPL tolerates.
+type stdinApprover struct{ reader *bufio.Reader }
+
+func (s stdinApprover) RequestApproval(ctx context.Context, req engine.ApprovalRequest) (engine.Decision, error) {
+	fmt.Printf("\n▸ approval needed: %s %s\n  [y] allow once   [a] allow for this session   [n] decline — decide: ",
+		req.Tool, req.Summary)
+	lineCh := make(chan string, 1)
+	go func() {
+		line, err := s.reader.ReadString('\n')
+		if err != nil {
+			lineCh <- "n"
+			return
+		}
+		lineCh <- strings.TrimSpace(line)
+	}()
+	select {
+	case ans := <-lineCh:
+		switch strings.ToLower(ans) {
+		case "y", "yes", "":
+			return engine.AllowOnce, nil
+		case "a":
+			return engine.AllowSession, nil
+		default:
+			return engine.Deny, nil
+		}
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
 }
 

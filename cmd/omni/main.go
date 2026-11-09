@@ -59,6 +59,7 @@ func usage() {
 
 Usage:
   omni run "task"          Run one task with the agent and print the result
+  omni run -auto-approve   ... allowing commands without asking (deny-list still applies)
   omni run -resume <id>    Continue a saved session with a new task
   omni run -v "task"       Also show reasoning and tool results live
   omni chat                Streaming multi-turn REPL (Ctrl-C soft-interrupts)
@@ -88,9 +89,16 @@ func newProvider(c cfg) provider.Provider { return provider.NewOpenAI(c.OpenAICo
 
 // newEngineFor builds the engine with builtin tools rooted at workDir,
 // context-window management enabled (config value or auto-discovered from
-// the endpoint), and the model-driven rolling summarizer installed.
+// the endpoint), the model-driven rolling summarizer installed, and the
+// command deny-list always active. Callers set the approver (auto-approve
+// for headless, interactive/IPC flows otherwise).
 func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
+	dl, err := tools.NewDenyList(c.denyPatterns)
+	if err != nil {
+		return nil, err
+	}
 	reg := tools.NewRegistry(tools.NewEnv(workDir, c.maxOutput))
+	reg.Env().SetDenyList(dl)
 	if err := reg.RegisterBuiltins(); err != nil {
 		return nil, err
 	}
@@ -195,6 +203,7 @@ func runCmd(args []string) error {
 	steps := fs.Int("steps", c.maxSteps, "step budget for this turn")
 	verbose := fs.Bool("v", c.showReasoning, "print reasoning and tool results live")
 	resume := fs.String("resume", "", "resume a saved session by id")
+	auto := fs.Bool("auto-approve", false, "run approval-required tools without asking (deny-list still applies)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -239,6 +248,9 @@ func runCmd(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *auto {
+		eng.SetAutoApprove()
+	} // else: headless default-deny (guidance explains the options)
 	eng.L = &cliListener{w: os.Stdout, verbose: *verbose}
 
 	fmt.Printf("▸ model   %s @ %s\n▸ session %s\n▸ task    %.120s\n\n", model, c.BaseURL, sess.ID, task)

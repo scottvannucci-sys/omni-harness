@@ -13,11 +13,14 @@ import (
 )
 
 // RunCommand executes a shell command in the working directory and returns
-// combined output. v0.0 has no sandboxing (ROADMAP v0.4); errors are returned
-// with exit codes so the model can react instead of retrying blind.
+// combined output. It is approval-required (ROADMAP v0.4): the deny-list
+// denies outright, everything else waits for a human decision; with no
+// approver configured (headless) it is refused with guidance.
 type RunCommand struct{ env *Env }
 
 func NewRunCommand(env *Env) RunCommand { return RunCommand{env: env} }
+
+func (RunCommand) PermLevel() Permission { return PermApprovalRequired }
 
 type runCommandArgs struct {
 	Command        string `json:"command"`

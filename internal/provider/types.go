@@ -50,6 +50,7 @@ type Meta struct {
 	Truncated    bool      `json:"truncated,omitempty"`
 	Interrupted  bool      `json:"interrupted,omitempty"`
 	Summary      bool      `json:"summary,omitempty"` // auto-compaction summary message
+	Denied       bool      `json:"denied,omitempty"`  // safety gate refusal, not executed
 }
 
 // ToolDef describes a tool to the model. The description is prompt material:

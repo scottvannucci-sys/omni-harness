@@ -29,6 +29,9 @@ type fileConfig struct {
 	UI struct {
 		ShowReasoning bool `json:"show_reasoning"`
 	} `json:"ui"`
+	Safety struct {
+		CommandDenyPatterns []string `json:"command_deny_patterns"`
+	} `json:"safety"`
 	SessionsDir string `json:"sessions_dir"`
 }
 
@@ -40,6 +43,7 @@ type cfg struct {
 	showReasoning         bool
 	contextWindow         int // 0 = auto-discover from the endpoint
 	reserveOutput         int // tokens kept for the model's reply when compacting
+	denyPatterns          []string
 }
 
 func configFilePath() (string, error) {
@@ -99,6 +103,7 @@ func loadConfig() cfg {
 				if fc.Engine.ReserveOutput > 0 {
 					c.reserveOutput = fc.Engine.ReserveOutput
 				}
+				c.denyPatterns = append(c.denyPatterns, fc.Safety.CommandDenyPatterns...)
 				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
 					c.sessionsDir = v
 				}
@@ -146,6 +151,13 @@ func loadConfig() cfg {
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_SHOW_REASONING")); v == "1" || strings.EqualFold(v, "true") {
 		c.showReasoning = true
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_COMMAND_DENY_PATTERNS")); v != "" {
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				c.denyPatterns = append(c.denyPatterns, p)
+			}
+		}
 	}
 	return c
 }

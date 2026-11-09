@@ -24,6 +24,7 @@ pub enum Notif {
     ToolDone { name: String, result_preview: String, duration_ms: i64 },
     Compacted { evicted: i64, kept: i64 },
     TurnComplete { reason: String, error: Option<String> },
+    ApprovalRequest { tool: String, summary: String, pending: bool },
     Unknown(String),
 }
 
@@ -180,6 +181,12 @@ impl Client {
         Ok(v.as_bool().unwrap_or(false))
     }
 
+    /// Answer a pending approval request (allow_once | allow_session | deny).
+    pub fn approval_respond(&self, decision: &str) -> Result<bool, String> {
+        let v = self.call("approval.respond", json!({ "decision": decision }))?;
+        Ok(v.get("delivered").and_then(|d| d.as_bool()).unwrap_or(false))
+    }
+
     pub fn snapshot(&self, session_id: &str) -> Result<Value, String> {
         self.call("state.snapshot", json!({"sessionId": session_id}))
     }
@@ -213,6 +220,11 @@ fn decode_notif(method: &str, params: &Value) -> Notif {
         "turn.complete" => Notif::TurnComplete {
             reason: s("reason"),
             error: params.get("error").and_then(|v| v.as_str()).map(String::from),
+        },
+        "approval.request" => Notif::ApprovalRequest {
+            tool: s("tool"),
+            summary: s("summary"),
+            pending: params.get("status").and_then(|v| v.as_str()) == Some("pending"),
         },
         other => Notif::Unknown(other.to_string()),
     }
