@@ -1,6 +1,6 @@
-// Command omni is the headless entry point: `omni run` executes one task
-// end-to-end; `omni models` lists what the endpoint serves. The serve/TUI
-// split lands in v0.1/v0.3 (docs/ROADMAP.md).
+// Command omni is the entry point: `run` executes one task (resumable),
+// `chat` is the streaming REPL, `sessions` lists saved transcripts, and
+// `models` lists what the endpoint serves.
 package main
 
 import (
@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -30,6 +31,10 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		err = runCmd(os.Args[2:])
+	case "chat":
+		err = chatCmd(os.Args[2:])
+	case "sessions":
+		err = sessionsCmd(os.Args[2:])
 	case "models":
 		err = modelsCmd(os.Args[2:])
 	case "help", "-h", "--help":
@@ -46,63 +51,45 @@ func main() {
 }
 
 func usage() {
-	fmt.Print(`omni — a local-first agent harness (v0.0)
+	fmt.Print(`omni — a local-first agent harness (v0.1)
 
 Usage:
-  omni run "task"        Run one task with the agent and print the result
-  omni run               Read the task from stdin (multi-line)
-  omni run -v "task"     Also show reasoning and tool results live
-  omni models            List models served at the endpoint
+  omni run "task"          Run one task with the agent and print the result
+  omni run -resume <id>    Continue a saved session with a new task
+  omni run -v "task"       Also show reasoning and tool results live
+  omni chat                Streaming multi-turn REPL (Ctrl-C soft-interrupts)
+  omni chat -resume <id>   Start the REPL from a saved session
+  omni sessions            List saved sessions
+  omni models              List models served at the endpoint
 
-Configuration (environment variables):
-  OMNI_BASE_URL    OpenAI-dialect endpoint (default http://192.168.50.206:8888/v1)
-  OMNI_API_KEY     bearer token; any value works on most local servers (default "dummy")
-  OMNI_MODEL       model id (default: first model reported by the endpoint)
-  OMNI_MAX_STEPS   step budget per turn (default 25)
-  OMNI_SESSIONS    transcript directory (default .omni/sessions)
+Configuration (first match wins: env > ~/.omni-harness/config.json > defaults):
+  OMNI_BASE_URL        OpenAI-dialect endpoint (default http://192.168.50.206:8888/v1)
+  OMNI_API_KEY         bearer token; any value works on most local servers
+  OMNI_MODEL           model id (default: first model reported by the endpoint)
+  OMNI_MAX_STEPS       step budget per turn (default 25)
+  OMNI_MAX_OUTPUT      tool output cap in bytes (default 16384)
+  OMNI_SESSIONS        transcript directory (default .omni/sessions)
+  OMNI_SHOW_REASONING  1|true to show reasoning live in chat
 
-Interrupting with Ctrl-C keeps the transcript written so far (resume lands in v0.1).
+Interrupting with Ctrl-C keeps the transcript written so far.
 `)
 }
 
-// ---- config ----
+// ---- shared construction ----
 
-type cfg struct {
-	provider.OpenAIConfig
-	maxSteps  int
-	sessions  string
-	maxOutput int
-}
+func newProvider(c cfg) provider.Provider { return provider.NewOpenAI(c.OpenAIConfig) }
 
-func cfgFromEnv() cfg {
-	c := cfg{
-		OpenAIConfig: provider.OpenAIConfig{
-			BaseURL: envStr("OMNI_BASE_URL", "http://192.168.50.206:8888/v1"),
-			APIKey:  envStr("OMNI_API_KEY", ""),
-			Model:   envStr("OMNI_MODEL", ""),
-		},
-		maxSteps:  envInt("OMNI_MAX_STEPS", 25),
-		sessions:  envStr("OMNI_SESSIONS", ".omni/sessions"),
-		maxOutput: 16 << 10,
+// newEngineFor builds the engine with builtin tools rooted at workDir.
+func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
+	reg := tools.NewRegistry(tools.NewEnv(workDir, c.maxOutput))
+	if err := reg.RegisterBuiltins(); err != nil {
+		return nil, err
 	}
-	return c
-}
-
-func envStr(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return def
-}
-
-func envInt(key string, def int) int {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		var n int
-		if _, err := fmt.Sscanf(v, "%d", &n); err == nil {
-			return n
-		}
-	}
-	return def
+	return &engine.Engine{
+		Provider: newProvider(c),
+		Tools:    reg,
+		Cfg:      engine.Config{MaxSteps: maxSteps, MaxToolOutputBytes: c.maxOutput},
+	}, nil
 }
 
 // resolveModel fills in the model id from the endpoint when unset.
@@ -137,13 +124,30 @@ func resolveModel(c cfg) (string, error) {
 	return list.Data[0].ID, nil
 }
 
+// sessionIDArg validates a user-supplied session id and returns its path.
+func sessionIDArg(dir, id string) (string, error) {
+	id = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(id), ".jsonl"))
+	if id == "" {
+		return "", fmt.Errorf("session id required")
+	}
+	if strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+		return "", fmt.Errorf("invalid session id: %q", id)
+	}
+	path := filepath.Join(dir, id+".jsonl")
+	if _, err := os.Stat(path); err != nil {
+		return "", fmt.Errorf("no such session: %s (run `omni sessions`)", id)
+	}
+	return path, nil
+}
+
 // ---- omni run ----
 
 func runCmd(args []string) error {
-	c := cfgFromEnv()
+	c := loadConfig()
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	steps := fs.Int("steps", c.maxSteps, "step budget for this turn")
-	verbose := fs.Bool("v", false, "print reasoning and tool results live")
+	verbose := fs.Bool("v", c.showReasoning, "print reasoning and tool results live")
+	resume := fs.String("resume", "", "resume a saved session by id")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -169,23 +173,26 @@ func runCmd(args []string) error {
 	if err != nil {
 		workDir = "."
 	}
-	sess, err := session.Create(c.sessions)
+
+	var sess *session.Session
+	if *resume == "" {
+		sess, err = session.Create(c.sessionsDir)
+	} else {
+		var path string
+		if path, err = sessionIDArg(c.sessionsDir, *resume); err == nil {
+			sess, err = session.Load(path)
+		}
+	}
 	if err != nil {
-		return fmt.Errorf("could not create session in %s: %v", c.sessions, err)
+		return err
 	}
 	defer sess.Close()
 
-	reg := tools.NewRegistry(tools.NewEnv(workDir, c.maxOutput))
-	if err := reg.RegisterBuiltins(); err != nil {
+	eng, err := newEngineFor(c, workDir, *steps)
+	if err != nil {
 		return err
 	}
-
-	eng := &engine.Engine{
-		Provider: provider.NewOpenAI(c.OpenAIConfig),
-		Tools:    reg,
-		Cfg:      engine.Config{MaxSteps: *steps, MaxToolOutputBytes: c.maxOutput},
-		L:        cliListener{w: os.Stdout, verbose: *verbose},
-	}
+	eng.L = &cliListener{w: os.Stdout, verbose: *verbose}
 
 	fmt.Printf("▸ model   %s @ %s\n▸ session %s\n▸ task    %.120s\n\n", model, c.BaseURL, sess.ID, task)
 	start := time.Now()
@@ -201,62 +208,39 @@ func runCmd(args []string) error {
 	case runErr == nil:
 		return nil
 	case errors.Is(runErr, engine.ErrMaxSteps):
-		fmt.Fprintln(os.Stderr, "notice: the step budget ran out; the transcript is saved and the session stays resumable")
+		fmt.Fprintf(os.Stderr, "notice: the step budget ran out; resume with: omni run -resume %s \"continue\"\n", sess.ID)
 		return nil
 	default:
 		return runErr
 	}
 }
 
-// ---- stream rendering ----
+// ---- omni sessions ----
 
-// cliListener renders the stream for a terminal: content as-is, reasoning
-// dimmed (with -v), tools as compact lines.
-type cliListener struct {
-	w       *os.File
-	verbose bool
-}
-
-const (
-	ansiDim   = "\x1b[2m"
-	ansiReset = "\x1b[0m"
-)
-
-func (l cliListener) Delta(text string) { fmt.Fprint(l.w, text) }
-
-func (l cliListener) Reasoning(text string) {
-	if l.verbose {
-		fmt.Fprint(l.w, ansiDim+text+ansiReset)
+func sessionsCmd(args []string) error {
+	c := loadConfig()
+	fs := flag.NewFlagSet("sessions", flag.ExitOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-}
-
-func (l cliListener) ToolStart(call provider.ToolCall) {
-	fmt.Fprintf(l.w, "\n▸ %s %s\n", call.Name, previewArgs(call.Args))
-}
-
-func (l cliListener) ToolResult(_ provider.ToolCall, result string, durMS int64) {
-	fmt.Fprintf(l.w, "  ✓ %dms\n", durMS)
-	if l.verbose {
-		preview := strings.ReplaceAll(result, "\n", "\n    ")
-		if len(preview) > 600 {
-			preview = preview[:600] + " …"
-		}
-		fmt.Fprintf(l.w, "    %s\n", preview)
+	infos, err := session.List(c.sessionsDir)
+	if err != nil {
+		return err
 	}
-}
-
-func previewArgs(raw json.RawMessage) string {
-	s := strings.Join(strings.Fields(string(raw)), " ")
-	if len(s) > 140 {
-		s = s[:140] + "…"
+	if len(infos) == 0 {
+		fmt.Println("no sessions yet — run `omni run \"...\"` or `omni chat`")
+		return nil
 	}
-	return s
+	for _, in := range infos {
+		fmt.Printf("%s  %s  %6s  %s\n", in.ID, in.Modified.Format("2006-01-02 15:04"), formatBytes(int(in.SizeBytes)), in.FirstTask)
+	}
+	return nil
 }
 
 // ---- omni models ----
 
 func modelsCmd(args []string) error {
-	c := cfgFromEnv()
+	c := loadConfig()
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/models", nil)
 	key := c.APIKey
 	if key == "" {

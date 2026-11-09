@@ -1,6 +1,9 @@
-# omni-harness
+omni-harness
+============
 
 A speed-first, local-first AI agent harness — your own "DeepSeek Harness" / "Hermes" style stack, built around local models served by Ollama or vLLM.
+
+**Status: v0.1** — streaming REPL, session resume, soft interrupts, config file, on top of the verified v0.0 core.
 
 ## What it is
 
@@ -73,10 +76,18 @@ go run ./cmd/omni models
 # first end-to-end agent task
 go run ./cmd/omni run "Create hello.txt containing 'hi from omni', then read it back to verify."
 
+# interactive: streaming multi-turn chat (Ctrl-C soft-interrupts a turn)
+go run ./cmd/omni chat
+
+# continue where a previous session left off (history fully restored)
+go run ./cmd/omni sessions
+go run ./cmd/omni run -resume <session-id> "continue the task"
+
 # build the real binary
 go build -o bin/omni.exe ./cmd/omni
 ```
 
-Configuration via environment: `OMNI_BASE_URL`, `OMNI_API_KEY`, `OMNI_MODEL`,
-`OMNI_MAX_STEPS`, `OMNI_SESSIONS`. Transcripts land in `.omni/sessions/*.jsonl` —
-they record exactly what the model saw.
+Configuration: environment variables beat `~/.omni-harness/config.json`, which beats
+defaults. Env: `OMNI_BASE_URL`, `OMNI_API_KEY`, `OMNI_MODEL`, `OMNI_MAX_STEPS`,
+`OMNI_MAX_OUTPUT`, `OMNI_SESSIONS`, `OMNI_SHOW_REASONING`. Transcripts land in
+`.omni/sessions/*.jsonl` — they record exactly what the model saw.

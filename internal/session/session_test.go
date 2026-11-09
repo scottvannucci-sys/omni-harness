@@ -71,3 +71,40 @@ func TestAppendSurvivesCrashSimulation(t *testing.T) {
 		t.Fatalf("crash recovery failed: %#v", loaded.Messages)
 	}
 }
+
+func TestListSummaries(t *testing.T) {
+	dir := t.TempDir()
+	for _, task := range []string{"first task about testing the harness", "second task"} {
+		s, err := Create(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Append(provider.Message{Role: provider.RoleUser, Content: task}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	infos, err := List(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 2 {
+		t.Fatalf("infos = %d, want 2", len(infos))
+	}
+	if infos[0].ID == "" || infos[0].Path == "" || infos[0].SizeBytes == 0 {
+		t.Fatalf("incomplete info: %+v", infos[0])
+	}
+	found := map[string]bool{}
+	for _, in := range infos {
+		found[in.FirstTask] = true
+	}
+	if !found["first task about testing the harness"] || !found["second task"] {
+		t.Fatalf("first tasks not summarized: %v", found)
+	}
+	if infos[0].Modified.Before(infos[1].Modified) {
+		t.Fatalf("list must be newest first: %+v", infos)
+	}
+}

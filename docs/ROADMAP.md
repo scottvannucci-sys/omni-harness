@@ -13,12 +13,17 @@ Each milestone has a ship criterion — "done" means a human used it, not that c
   command — end to end, one turn chain, against a local vLLM endpoint.
 
 ## v0.1 — Honest CLI
-- [ ] Streaming REPL: token deltas printed live; Ctrl-C = soft interrupt at tool
-      boundary (history preserved, session resumable).
-- [ ] Tool events in the stream (`▸ run_command …`, `✓ 1.2s, 340B`).
-- [ ] Config file + env (`OMNI_BASE_URL`, model, max_steps, output caps).
-- **Ship criterion:** a 10-minute multi-tool task is comfortable to watch and can be
-  interrupted and resumed without losing the transcript.
+- [x] Streaming REPL (`omni chat`): token deltas live; Ctrl-C = soft interrupt at
+      tool boundary (history preserved, session resumable) — interrupt path covered
+      by an engine test that cancels mid-tool.
+- [x] Tool events in the stream (`▸ run_command …`, `✓ 180ms, 9B`).
+- [x] Config file (`~/.omni-harness/config.json`) + env (base URL, model, max steps,
+      output caps, sessions dir), merged defaults < file < env.
+- [x] Session resume: `omni run -resume <id>` / `omni chat -resume <id>` / `/resume`,
+      `omni sessions` list.
+- **Ship criterion (met):** multi-tool tasks are comfortable to watch; sessions can be
+  interrupted (tested) and resumed (live-verified cross-turn) without losing the
+  transcript.
 
 ## v0.2 — Context management (the quality milestone)
 - [ ] Token accounting (per-message; provider-reported where available, heuristic fallback).

@@ -1,0 +1,127 @@
+package main
+
+// Config resolution: defaults < ~/.omni-harness/config.json < environment.
+// JSON (not YAML) keeps the v0.x toolchain stdlib-only; revisit when the
+// config grows past a screenful (DECISIONS.md #9).
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"omni-harness/internal/provider"
+)
+
+type fileConfig struct {
+	Provider struct {
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+		Model   string `json:"model"`
+	} `json:"provider"`
+	Engine struct {
+		MaxSteps           int `json:"max_steps"`
+		MaxToolOutputBytes int `json:"max_tool_output_bytes"`
+	} `json:"engine"`
+	UI struct {
+		ShowReasoning bool `json:"show_reasoning"`
+	} `json:"ui"`
+	SessionsDir string `json:"sessions_dir"`
+}
+
+type cfg struct {
+	provider.OpenAIConfig // embedded: BaseURL, APIKey, Model
+	maxSteps              int
+	maxOutput             int
+	sessionsDir           string
+	showReasoning         bool
+}
+
+func configFilePath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".omni-harness", "config.json"), nil
+}
+
+// configFilePathFn is the seam tests use to redirect the config file.
+var configFilePathFn = configFilePath
+
+func defaultBaseURL() string { return "http://192.168.50.206:8888/v1" }
+
+// loadConfig merges defaults < config file < environment. Empty file/env
+// values never clobber a higher-precedence layer.
+func loadConfig() cfg {
+	c := cfg{
+		OpenAIConfig: provider.OpenAIConfig{
+			BaseURL: defaultBaseURL(),
+			APIKey:  "",
+			Model:   "",
+		},
+		maxSteps:      25,
+		maxOutput:     16 << 10,
+		sessionsDir:   ".omni/sessions",
+		showReasoning: false,
+	}
+
+	if path, err := configFilePathFn(); err == nil {
+		if data, err := os.ReadFile(path); err == nil {
+			var fc fileConfig
+			if err := json.Unmarshal(data, &fc); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: ignoring malformed %s: %v\n", path, err)
+			} else {
+				if v := strings.TrimSpace(fc.Provider.BaseURL); v != "" {
+					c.BaseURL = v
+				}
+				if v := strings.TrimSpace(fc.Provider.APIKey); v != "" {
+					c.APIKey = v
+				}
+				if v := strings.TrimSpace(fc.Provider.Model); v != "" {
+					c.Model = v
+				}
+				if fc.Engine.MaxSteps > 0 {
+					c.maxSteps = fc.Engine.MaxSteps
+				}
+				if fc.Engine.MaxToolOutputBytes > 0 {
+					c.maxOutput = fc.Engine.MaxToolOutputBytes
+				}
+				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
+					c.sessionsDir = v
+				}
+				c.showReasoning = fc.UI.ShowReasoning
+			}
+		}
+	}
+
+	// environment wins over the file
+	if v := strings.TrimSpace(os.Getenv("OMNI_BASE_URL")); v != "" {
+		c.BaseURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_API_KEY")); v != "" {
+		c.APIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_MODEL")); v != "" {
+		c.Model = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_MAX_STEPS")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			c.maxSteps = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_MAX_OUTPUT")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			c.maxOutput = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_SESSIONS")); v != "" {
+		c.sessionsDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_SHOW_REASONING")); v == "1" || strings.EqualFold(v, "true") {
+		c.showReasoning = true
+	}
+	return c
+}

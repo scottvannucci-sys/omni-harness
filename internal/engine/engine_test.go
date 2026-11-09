@@ -21,17 +21,29 @@ func (nilListener) Reasoning(string)                            {}
 func (nilListener) ToolStart(provider.ToolCall)                 {}
 func (nilListener) ToolResult(provider.ToolCall, string, int64) {}
 
-func newEngine(t *testing.T, p provider.Provider, cfg Config) (*Engine, *session.Session) {
+func newToolRegistry(t *testing.T) *tools.Registry {
 	t.Helper()
 	reg := tools.NewRegistry(tools.NewEnv(t.TempDir(), 4096))
 	if err := reg.RegisterBuiltins(); err != nil {
 		t.Fatal(err)
 	}
+	return reg
+}
+
+func newSession(t *testing.T) *session.Session {
+	t.Helper()
 	sess, err := session.Create(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { sess.Close() })
+	return sess
+}
+
+func newEngine(t *testing.T, p provider.Provider, cfg Config) (*Engine, *session.Session) {
+	t.Helper()
+	reg := newToolRegistry(t)
+	sess := newSession(t)
 	if cfg.MaxSteps == 0 {
 		cfg.MaxSteps = 25
 	}

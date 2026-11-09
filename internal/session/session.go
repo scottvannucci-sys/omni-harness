@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -126,3 +127,55 @@ func (s *Session) writeLine(v any) error {
 
 // Close flushes and closes the file.
 func (s *Session) Close() error { return s.file.Close() }
+
+// Info describes a saved session for listing purposes.
+type Info struct {
+	ID        string    `json:"id"`
+	Path      string    `json:"path"`
+	FirstTask string    `json:"firstTask"`
+	Modified  time.Time `json:"modified"`
+	SizeBytes int64     `json:"sizeBytes"`
+}
+
+// List summarizes the sessions in dir, newest first. FirstTask is the first
+// user message (truncated); scanning stops as soon as it is found.
+func List(dir string) ([]Info, error) {
+	matches, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	infos := make([]Info, 0, len(matches))
+	for _, path := range matches {
+		st, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		info := Info{
+			ID:        strings.TrimSuffix(filepath.Base(path), ".jsonl"),
+			Path:      path,
+			Modified:  st.ModTime(),
+			SizeBytes: st.Size(),
+		}
+		if f, err := os.Open(path); err == nil {
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+			for sc.Scan() {
+				var env envelope
+				if json.Unmarshal(sc.Bytes(), &env) != nil || env.Type != "msg" {
+					continue
+				}
+				if env.Message.Role == provider.RoleUser {
+					info.FirstTask = strings.TrimSpace(env.Message.Content)
+					if len(info.FirstTask) > 80 {
+						info.FirstTask = info.FirstTask[:80] + "…"
+					}
+					break
+				}
+			}
+			f.Close()
+		}
+		infos = append(infos, info)
+	}
+	sort.Slice(infos, func(i, j int) bool { return infos[i].Modified.After(infos[j].Modified) })
+	return infos, nil
+}
