@@ -20,6 +20,7 @@ func (nilListener) Delta(string)                                {}
 func (nilListener) Reasoning(string)                            {}
 func (nilListener) ToolStart(provider.ToolCall)                 {}
 func (nilListener) ToolResult(provider.ToolCall, string, int64) {}
+func (nilListener) Compacted(evicted, kept int)                 {}
 
 func newToolRegistry(t *testing.T) *tools.Registry {
 	t.Helper()

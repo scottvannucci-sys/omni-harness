@@ -49,6 +49,7 @@ type Meta struct {
 	DurationMS   int64     `json:"durationMs,omitempty"`
 	Truncated    bool      `json:"truncated,omitempty"`
 	Interrupted  bool      `json:"interrupted,omitempty"`
+	Summary      bool      `json:"summary,omitempty"` // auto-compaction summary message
 }
 
 // ToolDef describes a tool to the model. The description is prompt material:

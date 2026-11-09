@@ -16,7 +16,6 @@ import (
 
 	"omni-harness/internal/engine"
 	"omni-harness/internal/session"
-	"omni-harness/internal/tools"
 )
 
 func chatCmd(args []string) error {
@@ -39,14 +38,9 @@ func chatCmd(args []string) error {
 	if err != nil {
 		workDir = "."
 	}
-	reg := tools.NewRegistry(tools.NewEnv(workDir, c.maxOutput))
-	if err := reg.RegisterBuiltins(); err != nil {
+	eng, err := newEngineFor(c, workDir, *steps)
+	if err != nil {
 		return err
-	}
-	eng := &engine.Engine{
-		Provider: newProvider(c),
-		Tools:    reg,
-		Cfg:      engine.Config{MaxSteps: *steps, MaxToolOutputBytes: c.maxOutput},
 	}
 
 	sess, err := openSession(c.sessionsDir, *resumeID)

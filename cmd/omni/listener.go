@@ -52,6 +52,10 @@ func (l *cliListener) ToolResult(_ provider.ToolCall, result string, durMS int64
 	}
 }
 
+func (l *cliListener) Compacted(evicted, kept int) {
+	fmt.Fprintf(l.w, "\n▸ context compacted: %d messages folded into a rolling summary, %d kept\n", evicted, kept)
+}
+
 func previewArgs(raw json.RawMessage) string {
 	s := strings.Join(strings.Fields(string(raw)), " ")
 	if len(s) > 140 {

@@ -79,17 +79,57 @@ Interrupting with Ctrl-C keeps the transcript written so far.
 
 func newProvider(c cfg) provider.Provider { return provider.NewOpenAI(c.OpenAIConfig) }
 
-// newEngineFor builds the engine with builtin tools rooted at workDir.
+// newEngineFor builds the engine with builtin tools rooted at workDir,
+// context-window management enabled (config value or auto-discovered from
+// the endpoint), and the model-driven rolling summarizer installed.
 func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	reg := tools.NewRegistry(tools.NewEnv(workDir, c.maxOutput))
 	if err := reg.RegisterBuiltins(); err != nil {
 		return nil, err
 	}
-	return &engine.Engine{
+	eng := &engine.Engine{
 		Provider: newProvider(c),
 		Tools:    reg,
 		Cfg:      engine.Config{MaxSteps: maxSteps, MaxToolOutputBytes: c.maxOutput},
-	}, nil
+	}
+	eng.SetContextWindow(discoverContextWindow(c), c.reserveOutput)
+	eng.SetSummarizer(engine.NewRawSummarizer(c.OpenAIConfig))
+	return eng, nil
+}
+
+// discoverContextWindow returns the configured window, or asks /models for
+// the first model's context_length. Failures return 0 (compaction disabled)
+// with a note on stderr — never fatal.
+func discoverContextWindow(c cfg) int {
+	if c.contextWindow > 0 {
+		return c.contextWindow
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/models", nil)
+	if err != nil {
+		return 0
+	}
+	key := c.APIKey
+	if key == "" {
+		key = "dummy"
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "note: could not auto-discover the context window (%v); compaction disabled\n", err)
+		return 0
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	var list struct {
+		Data []struct {
+			ContextLength int `json:"context_length"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &list) != nil || len(list.Data) == 0 || list.Data[0].ContextLength <= 0 {
+		fmt.Fprintln(os.Stderr, "note: endpoint reports no context_length; set engine.context_window in the config to enable compaction")
+		return 0
+	}
+	return list.Data[0].ContextLength
 }
 
 // resolveModel fills in the model id from the endpoint when unset.

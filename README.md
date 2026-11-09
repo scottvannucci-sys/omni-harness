@@ -3,7 +3,9 @@ omni-harness
 
 A speed-first, local-first AI agent harness — your own "DeepSeek Harness" / "Hermes" style stack, built around local models served by Ollama or vLLM.
 
-**Status: v0.1** — streaming REPL, session resume, soft interrupts, config file, on top of the verified v0.0 core.
+**Status: v0.2** — context management (calibrated token estimation, auto context
+window, rolling summaries with whole-turn eviction) on top of the v0.1 CLI (streaming
+REPL, resume, soft interrupts) and verified v0.0 core.
 
 ## What it is
 
@@ -51,6 +53,7 @@ That is why the plan below sequences the protocol before either UI.
 | [docs/DECISIONS.md](docs/DECISIONS.md) | The decision log (language split, chat format, safety, …) |
 | [docs/specs/agent-loop.md](docs/specs/agent-loop.md) | The core loop, message model, error-as-guidance rules |
 | [docs/specs/providers-local.md](docs/specs/providers-local.md) | Ollama/vLLM adapter design, tool-call parsing, streaming |
+| [docs/specs/context.md](docs/specs/context.md) | Token estimation, calibration, and compaction design |
 
 ## Status
 

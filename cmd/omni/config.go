@@ -23,6 +23,8 @@ type fileConfig struct {
 	Engine struct {
 		MaxSteps           int `json:"max_steps"`
 		MaxToolOutputBytes int `json:"max_tool_output_bytes"`
+		ContextWindow      int `json:"context_window"`
+		ReserveOutput      int `json:"reserve_output"`
 	} `json:"engine"`
 	UI struct {
 		ShowReasoning bool `json:"show_reasoning"`
@@ -36,6 +38,8 @@ type cfg struct {
 	maxOutput             int
 	sessionsDir           string
 	showReasoning         bool
+	contextWindow         int // 0 = auto-discover from the endpoint
+	reserveOutput         int // tokens kept for the model's reply when compacting
 }
 
 func configFilePath() (string, error) {
@@ -64,6 +68,8 @@ func loadConfig() cfg {
 		maxOutput:     16 << 10,
 		sessionsDir:   ".omni/sessions",
 		showReasoning: false,
+		contextWindow: 0,
+		reserveOutput: 4096,
 	}
 
 	if path, err := configFilePathFn(); err == nil {
@@ -86,6 +92,12 @@ func loadConfig() cfg {
 				}
 				if fc.Engine.MaxToolOutputBytes > 0 {
 					c.maxOutput = fc.Engine.MaxToolOutputBytes
+				}
+				if fc.Engine.ContextWindow > 0 {
+					c.contextWindow = fc.Engine.ContextWindow
+				}
+				if fc.Engine.ReserveOutput > 0 {
+					c.reserveOutput = fc.Engine.ReserveOutput
 				}
 				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
 					c.sessionsDir = v
@@ -119,6 +131,18 @@ func loadConfig() cfg {
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_SESSIONS")); v != "" {
 		c.sessionsDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_CONTEXT_WINDOW")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			c.contextWindow = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_RESERVE_OUTPUT")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			c.reserveOutput = n
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_SHOW_REASONING")); v == "1" || strings.EqualFold(v, "true") {
 		c.showReasoning = true

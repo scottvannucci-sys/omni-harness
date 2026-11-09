@@ -43,6 +43,9 @@ type Listener interface {
 	Reasoning(text string)
 	ToolStart(call provider.ToolCall)
 	ToolResult(call provider.ToolCall, result string, durationMS int64)
+	// Compacted reports an auto-compaction event: evicted messages were
+	// replaced by a rolling summary and kept messages.
+	Compacted(evicted, kept int)
 }
 
 // Engine runs turns against a provider with a tool registry.
@@ -51,6 +54,12 @@ type Engine struct {
 	Tools    *tools.Registry
 	Cfg      Config
 	L        Listener // nil-safe
+
+	// context management (v0.2); see compact.go
+	windowTokens  int // 0 disables auto-compaction
+	reserveOutput int
+	summarizer    Summarizer
+	cal           calibrator
 }
 
 // Run executes one user turn to completion. Every message the model will
@@ -65,14 +74,18 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 	system := hcontext.SystemPrompt(e.Tools.Env().WorkDir, names(toolNames))
 
 	for step := 0; step < e.Cfg.MaxSteps; step++ {
-		msgs := hcontext.Assemble(system, sess.Messages)
+		kept, cerr := e.compactHistory(ctx, sess, system, toolNames)
+		if cerr != nil {
+			return cerr
+		}
+		msgs := hcontext.Assemble(system, kept)
 
 		stream, err := e.Provider.Stream(ctx, msgs, toolNames)
 		if err != nil {
 			return err // adapter errors are already in the guidance register
 		}
 
-		assistant, err := e.consume(ctx, stream)
+		assistant, err := e.consume(ctx, stream, msgs)
 		if err != nil || ctx.Err() != nil {
 			// Preserve any partial output before surfacing the failure.
 			if assistant.Content != "" || len(assistant.ToolCalls) > 0 {
@@ -106,8 +119,9 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 	return ErrMaxSteps
 }
 
-// consume streams one model response into an assistant message.
-func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event) (provider.Message, error) {
+// consume streams one model response into an assistant message. sent is the
+// exact message list the request carried, for estimator calibration.
+func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event, sent []provider.Message) (provider.Message, error) {
 	var (
 		content   string
 		reasoning string
@@ -134,6 +148,7 @@ func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event) (prov
 			if ev.Usage != nil {
 				msg.Meta.InputTokens = ev.Usage.InputTokens
 				msg.Meta.OutputTokens = ev.Usage.OutputTokens
+				e.cal.report(ev.Usage.InputTokens, hcontext.MessagesTokens(sent))
 			}
 			msg.Meta.Reasoning = reasoning
 			return msg, nil

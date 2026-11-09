@@ -18,9 +18,10 @@ import (
 
 // OpenAIConfig configures the OpenAI-dialect adapter.
 type OpenAIConfig struct {
-	BaseURL string // e.g. http://192.168.50.206:8888/v1 (trailing slash tolerated)
-	APIKey  string // sent as Bearer; dummy used when empty (vLLM/LM Studio compat)
-	Model   string // e.g. GLM-5.3-Flash
+	BaseURL   string // e.g. http://192.168.50.206:8888/v1 (trailing slash tolerated)
+	APIKey    string // sent as Bearer; dummy used when empty (vLLM/LM Studio compat)
+	Model     string // e.g. GLM-5.3-Flash
+	MaxTokens int    // optional max_tokens cap (0 = unset); used by bounded calls
 }
 
 // OpenAI is a Provider over any OpenAI-dialect chat-completions endpoint.
@@ -70,6 +71,7 @@ type chatRequest struct {
 	Tools         []wireToolDef  `json:"tools,omitempty"`
 	Stream        bool           `json:"stream"`
 	StreamOptions *streamOptions `json:"stream_options,omitempty"`
+	MaxTokens     int            `json:"max_tokens,omitempty"`
 }
 
 type chatResponseError struct {
@@ -160,6 +162,7 @@ func (o *OpenAI) Stream(ctx context.Context, msgs []Message, tools []ToolDef) (<
 		Messages:      toWire(msgs),
 		Stream:        true,
 		StreamOptions: &streamOptions{IncludeUsage: true},
+		MaxTokens:     o.cfg.MaxTokens,
 	}
 	for _, t := range tools {
 		reqBody.Tools = append(reqBody.Tools, wireToolDef{Type: "function", Function: t})
@@ -181,6 +184,55 @@ func (o *OpenAI) Stream(ctx context.Context, msgs []Message, tools []ToolDef) (<
 
 func (o *OpenAI) endpoint() string {
 	return strings.TrimRight(o.cfg.BaseURL, "/") + "/chat/completions"
+}
+
+// CompleteRaw performs one non-streaming, tool-less completion with no
+// history — for internal callers like the summarizer, never the agent loop.
+// Returns the message content; reasoning-only or length-cut replies surface
+// as errors so callers can fall back.
+func (o *OpenAI) CompleteRaw(ctx context.Context, system, user string) (string, error) {
+	payload, err := json.Marshal(chatRequest{
+		Model: o.cfg.Model,
+		Messages: []wireMsg{
+			{Role: "system", Content: &system},
+			{Role: "user", Content: &user},
+		},
+		MaxTokens: o.cfg.MaxTokens,
+	})
+	if err != nil {
+		return "", guidanceErr("internal: could not encode request: %v", err)
+	}
+	resp, err := o.postWithRetry(ctx, payload)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", guidanceErr("reading the summarizer response failed: %v", err)
+	}
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", guidanceErr("could not parse the summarizer response: %v", err)
+	}
+	if len(out.Choices) == 0 {
+		return "", guidanceErr("summarizer response contained no choices")
+	}
+	content := strings.TrimSpace(out.Choices[0].Message.Content)
+	if content == "" {
+		// reasoning models can spend the whole budget thinking; treat an
+		// empty answer as a failure so the caller falls back
+		return "", guidanceErr("summarizer produced no content (finish_reason %s) — reasoning consumed the token budget", out.Choices[0].FinishReason)
+	}
+	return content, nil
 }
 
 // postWithRetry sends the request, retrying 429/5xx 3x with exponential

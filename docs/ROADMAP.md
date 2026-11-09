@@ -26,12 +26,20 @@ Each milestone has a ship criterion — "done" means a human used it, not that c
   transcript.
 
 ## v0.2 — Context management (the quality milestone)
-- [ ] Token accounting (per-message; provider-reported where available, heuristic fallback).
-- [ ] Tool-output truncation with a "truncated, here's how to see more" suffix.
-- [ ] History compaction: keep system + recent turns; summarize evicted middle into a
-      running "so far" note; compaction events recorded in the transcript.
-- **Ship criterion:** a 50-step task completes without the model losing earlier
-  decisions (spot-checkable in the JSONL transcript).
+- [x] Token accounting: heuristic estimator calibrated against provider-reported
+      `prompt_tokens` (clamped EMA); system prompt + tool definitions counted as
+      fixed overhead (live-measured: they dominate small prompts).
+- [x] Tool-output truncation with a "truncated, here's how to see more" suffix
+      (shipped in v0.0 `tools.Cap`; unchanged).
+- [x] History compaction: whole-turn eviction with step-level fallback, tool
+      call/result pairs never split, model-written rolling summary (previous
+      summary passed forward; naive deterministic fallback; transcript-recorded
+      as first-class `Meta.Summary` messages). Context window auto-discovered
+      from `/models` or set via config/env.
+- **Ship criterion (met, live-verified):** a session forced through repeated
+  compactions (tiny window) still recalled seeded facts (codeword/dates/site)
+  that existed only inside evicted messages — the model reproduced them before
+  any file read, proving they came from the rolling summary.
 
 ## v0.3 — IPC + Rust TUI (the hybrid milestone)
 - [ ] JSON-RPC server (stdio first, then named pipe/UDS) per ARCHITECTURE §3, with
