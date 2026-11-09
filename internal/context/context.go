@@ -1,0 +1,41 @@
+// Package context assembles what the model sees each step: the system prompt
+// plus the (v0.0: unmodified) history. Compaction lands here in v0.2.
+package context
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"time"
+
+	"omni-harness/internal/provider"
+)
+
+// SystemPrompt returns the v0.0 system prompt. It is prompt material: every
+// line teaches behavior, not policy bureaucracy.
+func SystemPrompt(workDir string, toolNames []string) string {
+	var b strings.Builder
+	b.WriteString("You are omni, a focused coding agent working directly on the user's machine.\n")
+	fmt.Fprintf(&b, "Working directory: %s\n", workDir)
+	fmt.Fprintf(&b, "Platform: %s. Current time: %s.\n", runtime.GOOS, time.Now().Format(time.RFC1123))
+	b.WriteString(`
+Rules of engagement:
+- You act through tools. Prefer the fewest tool calls that get the job done well.
+- Read before you write: never replace file content you have not seen this session.
+- After changing anything, verify the change (read it back or run a check command).
+- When a command fails, read the error and adjust; do not repeat the same call.
+- Keep answers tight: state what you did, what you found, what is next.
+- Relative paths resolve against the working directory above.`)
+	if len(toolNames) > 0 {
+		fmt.Fprintf(&b, "\nAvailable tools: %s.", strings.Join(toolNames, ", "))
+	}
+	return b.String()
+}
+
+// Assemble builds the message list for one model call. v0.0 sends the full
+// history unchanged; v0.2 adds token budgeting and middle-eviction here.
+func Assemble(system string, history []provider.Message) []provider.Message {
+	msgs := make([]provider.Message, 0, len(history)+1)
+	msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: system})
+	return append(msgs, history...)
+}

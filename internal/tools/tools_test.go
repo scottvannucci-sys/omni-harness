@@ -1,0 +1,142 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func testRegistry(t *testing.T) (*Env, *Registry) {
+	t.Helper()
+	env := NewEnv(t.TempDir(), 4096)
+	reg := NewRegistry(env)
+	if err := reg.RegisterBuiltins(); err != nil {
+		t.Fatal(err)
+	}
+	return env, reg
+}
+
+func mustTool(t *testing.T, reg *Registry, name string) Tool {
+	t.Helper()
+	tool, ok := reg.Get(name)
+	if !ok {
+		t.Fatalf("tool %q not registered", name)
+	}
+	return tool
+}
+
+func TestReadFileNumberedWindowed(t *testing.T) {
+	_, reg := testRegistry(t)
+	path := filepath.Join(reg.Env().WorkDir, "notes.txt")
+	os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0o644)
+
+	out, err := mustTool(t, reg, "read_file").Exec(context.Background(), json.RawMessage(`{"path":"notes.txt"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "1→alpha") || !strings.Contains(out, "3→gamma") {
+		t.Fatalf("missing numbered lines in %q", out)
+	}
+
+	out, err = mustTool(t, reg, "read_file").Exec(context.Background(), json.RawMessage(`{"path":"notes.txt","offset":2,"limit":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "2→beta") || strings.Contains(out, "1→alpha") {
+		t.Fatalf("window wrong in %q", out)
+	}
+	if !strings.Contains(out, "offset=3") {
+		t.Fatalf("continuation hint missing in %q", out)
+	}
+}
+
+func TestReadFileMissingGuidance(t *testing.T) {
+	_, reg := testRegistry(t)
+	_, err := mustTool(t, reg, "read_file").Exec(context.Background(), json.RawMessage(`{"path":"nope.txt"}`))
+	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "run_command") {
+		t.Fatalf("error should be actionable guidance, got: %v", err)
+	}
+}
+
+func TestWriteFileReadGate(t *testing.T) {
+	_, reg := testRegistry(t)
+	path := filepath.Join(reg.Env().WorkDir, "existing.txt")
+	os.WriteFile(path, []byte("old"), 0o644)
+
+	_, err := mustTool(t, reg, "write_file").Exec(context.Background(), json.RawMessage(`{"path":"existing.txt","content":"new"}`))
+	if err == nil || !strings.Contains(err.Error(), "read_file") {
+		t.Fatalf("overwrite without read must be refused, got: %v", err)
+	}
+
+	if _, err := mustTool(t, reg, "read_file").Exec(context.Background(), json.RawMessage(`{"path":"existing.txt"}`)); err != nil {
+		t.Fatal(err)
+	}
+	out, err := mustTool(t, reg, "write_file").Exec(context.Background(), json.RawMessage(`{"path":"existing.txt","content":"new"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "wrote") {
+		t.Fatalf("unexpected success output %q", out)
+	}
+	data, _ := os.ReadFile(path)
+	if string(data) != "new" {
+		t.Fatalf("content = %q", data)
+	}
+}
+
+func TestWriteFileCreatesParents(t *testing.T) {
+	_, reg := testRegistry(t)
+	rel := filepath.Join("sub", "dir", "new.txt")
+	if _, err := mustTool(t, reg, "write_file").Exec(context.Background(), json.RawMessage(`{"path":"`+rel+`","content":"hi"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(reg.Env().WorkDir, rel)); err != nil {
+		t.Fatalf("file not created: %v", err)
+	}
+}
+
+func TestCapTruncation(t *testing.T) {
+	out, truncated := Cap("short", 100)
+	if truncated || out != "short" {
+		t.Fatalf("short string must pass through unchanged")
+	}
+	out, truncated = Cap(strings.Repeat("x", 100), 10)
+	if !truncated || !strings.Contains(out, "truncated at 10 bytes") {
+		t.Fatalf("cap must explain truncation, got %q", out)
+	}
+}
+
+func TestRunCommandEcho(t *testing.T) {
+	_, reg := testRegistry(t)
+	out, err := mustTool(t, reg, "run_command").Exec(context.Background(), json.RawMessage(`{"command":"echo omni-probe"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "omni-probe") {
+		t.Fatalf("output missing echo result: %q", out)
+	}
+}
+
+func TestRunCommandExitCodeGuidance(t *testing.T) {
+	_, reg := testRegistry(t)
+	// "exit 3" is valid in both PowerShell (-Command) and sh -c.
+	out, err := mustTool(t, reg, "run_command").Exec(context.Background(), json.RawMessage(`{"command":"exit 3"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "[exit code: 3") {
+		t.Fatalf("exit code must surface as guidance (got %q) on %s", out, runtime.GOOS)
+	}
+}
+
+func TestInvalidArgsAreGuidance(t *testing.T) {
+	_, reg := testRegistry(t)
+	_, err := mustTool(t, reg, "read_file").Exec(context.Background(), json.RawMessage(`{"path": 123}`))
+	if err == nil || !strings.Contains(err.Error(), "valid JSON") {
+		t.Fatalf("schema violations must return guidance, got: %v", err)
+	}
+}

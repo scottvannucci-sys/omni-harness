@@ -1,0 +1,114 @@
+// Package tools holds the tool registry and builtin tools. Tool descriptions
+// are prompt material: they teach the model when and how to use the tool.
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+
+	"omni-harness/internal/provider"
+)
+
+// Env is shared tool state for one engine instance.
+type Env struct {
+	WorkDir        string // relative tool paths resolve against this
+	MaxOutputBytes int    // hard cap applied by the engine; tools also self-cap
+
+	mu        sync.Mutex
+	readFiles map[string]struct{} // absolute paths read this session (write_file gate)
+}
+
+func NewEnv(workDir string, maxOutputBytes int) *Env {
+	return &Env{WorkDir: workDir, MaxOutputBytes: maxOutputBytes, readFiles: map[string]struct{}{}}
+}
+
+func (e *Env) MarkRead(absPath string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.readFiles[absPath] = struct{}{}
+}
+
+func (e *Env) WasRead(absPath string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, ok := e.readFiles[absPath]
+	return ok
+}
+
+// Tool is one capability the model can call.
+type Tool interface {
+	Def() provider.ToolDef
+	Exec(ctx context.Context, args json.RawMessage) (string, error)
+}
+
+// Registry maps tool names to implementations, preserving definition order.
+type Registry struct {
+	env   *Env
+	tools map[string]Tool
+	order []string
+}
+
+func NewRegistry(env *Env) *Registry {
+	return &Registry{env: env, tools: map[string]Tool{}}
+}
+
+func (r *Registry) Env() *Env { return r.env }
+
+// RegisterBuiltins adds the v0.0 builtin toolset.
+func (r *Registry) RegisterBuiltins() error {
+	for _, t := range []Tool{NewReadFile(r.env), NewWriteFile(r.env), NewRunCommand(r.env)} {
+		if err := r.Register(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Register adds a tool; duplicate names are a programming error.
+func (r *Registry) Register(t Tool) error {
+	name := t.Def().Name
+	if _, dup := r.tools[name]; dup {
+		return fmt.Errorf("tool %q registered twice", name)
+	}
+	r.tools[name] = t
+	r.order = append(r.order, name)
+	return nil
+}
+
+// Definitions returns tool defs in registration order (stable prompts).
+func (r *Registry) Definitions() []provider.ToolDef {
+	defs := make([]provider.ToolDef, 0, len(r.order))
+	for _, name := range r.order {
+		defs = append(defs, r.tools[name].Def())
+	}
+	return defs
+}
+
+func (r *Registry) Get(name string) (Tool, bool) {
+	t, ok := r.tools[name]
+	return t, ok
+}
+
+// unmarshalArgs decodes tool arguments; invalid JSON becomes guidance for
+// the model, not a crash (agent-loop spec §3).
+func unmarshalArgs(raw json.RawMessage, v any) error {
+	if len(raw) == 0 {
+		return nil // no args; tools validate required fields themselves
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("tool arguments were not valid JSON for the schema: %v — re-issue the call with complete, valid JSON arguments", err)
+	}
+	return nil
+}
+
+// Cap truncates oversized results with a suffix that tells the model how to
+// get the rest — truncation is guidance, never a silent cliff.
+func Cap(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	cut := s[:maxBytes]
+	return cut + fmt.Sprintf("\n\n[output truncated at %d bytes — re-run with a narrower query (offset/limit, head/tail, or a more specific path) to see the rest]", maxBytes), true
+}

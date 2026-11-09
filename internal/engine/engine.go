@@ -1,0 +1,213 @@
+// Package engine implements the agent loop (docs/specs/agent-loop.md).
+// The loop is deliberately dumb: intelligence lives in prompts, tool
+// descriptions, and the guidance appended to tool results.
+package engine
+
+import (
+	stdctx "context"
+	"errors"
+	"fmt"
+	"time"
+
+	hcontext "omni-harness/internal/context"
+	"omni-harness/internal/provider"
+	"omni-harness/internal/session"
+	"omni-harness/internal/tools"
+)
+
+var (
+	// ErrInterrupted means the user canceled mid-turn; history is preserved.
+	ErrInterrupted = errors.New("turn interrupted")
+	// ErrMaxSteps means the step budget ran out; the session stays resumable.
+	ErrMaxSteps = errors.New("reached the step limit without a final answer")
+)
+
+// Config bounds one engine instance.
+type Config struct {
+	MaxSteps         int // default 25
+	MaxToolOutputBytes int
+}
+
+func (c *Config) defaults() {
+	if c.MaxSteps <= 0 {
+		c.MaxSteps = 25
+	}
+	if c.MaxToolOutputBytes <= 0 {
+		c.MaxToolOutputBytes = 16 << 10
+	}
+}
+
+// Listener receives stream events for a surface (CLI, TUI, tests).
+type Listener interface {
+	Delta(text string)
+	Reasoning(text string)
+	ToolStart(call provider.ToolCall)
+	ToolResult(call provider.ToolCall, result string, durationMS int64)
+}
+
+// Engine runs turns against a provider with a tool registry.
+type Engine struct {
+	Provider provider.Provider
+	Tools    *tools.Registry
+	Cfg      Config
+	L        Listener // nil-safe
+}
+
+// Run executes one user turn to completion. Every message the model will
+// ever see is appended to the session exactly once, in order.
+func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string) error {
+	e.Cfg.defaults()
+	if err := sess.Append(provider.Message{Role: provider.RoleUser, Content: userText}); err != nil {
+		return fmt.Errorf("session write failed: %v", err)
+	}
+
+	toolNames := e.Tools.Definitions()
+	system := hcontext.SystemPrompt(e.Tools.Env().WorkDir, names(toolNames))
+
+	for step := 0; step < e.Cfg.MaxSteps; step++ {
+		msgs := hcontext.Assemble(system, sess.Messages)
+
+		stream, err := e.Provider.Stream(ctx, msgs, toolNames)
+		if err != nil {
+			return err // adapter errors are already in the guidance register
+		}
+
+		assistant, err := e.consume(ctx, stream)
+		if err != nil || ctx.Err() != nil {
+			// Preserve any partial output before surfacing the failure.
+			if assistant.Content != "" || len(assistant.ToolCalls) > 0 {
+				assistant.Meta.Interrupted = ctx.Err() != nil
+				sess.Append(assistant)
+			}
+			if ctx.Err() != nil {
+				return ErrInterrupted
+			}
+			return err
+		}
+		if sess.Append(assistant) != nil {
+			return fmt.Errorf("session write failed")
+		}
+
+		if len(assistant.ToolCalls) == 0 {
+			return nil // final answer
+		}
+
+		// v0.0: dispatch sequentially — result order matches call order by
+		// construction. Parallel dispatch with ordered appends lands in v0.1.
+		for _, call := range assistant.ToolCalls {
+			if err := e.execCall(ctx, sess, call); err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
+				return ErrInterrupted
+			}
+		}
+	}
+	return ErrMaxSteps
+}
+
+// consume streams one model response into an assistant message.
+func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event) (provider.Message, error) {
+	var (
+		content   string
+		reasoning string
+		msg       provider.Message
+	)
+	msg.Role = provider.RoleAssistant
+	msg.Meta = &provider.Meta{At: time.Now()}
+
+	for ev := range stream {
+		switch ev.Kind {
+		case provider.EventDelta:
+			content += ev.Text
+			if e.L != nil {
+				e.L.Delta(ev.Text)
+			}
+		case provider.EventReasoning:
+			reasoning += ev.Text
+			if e.L != nil {
+				e.L.Reasoning(ev.Text)
+			}
+		case provider.EventDone:
+			msg.Content = content
+			msg.ToolCalls = ev.ToolCalls
+			if ev.Usage != nil {
+				msg.Meta.InputTokens = ev.Usage.InputTokens
+				msg.Meta.OutputTokens = ev.Usage.OutputTokens
+			}
+			msg.Meta.Reasoning = reasoning
+			return msg, nil
+		case provider.EventError:
+			msg.Content = content
+			msg.Meta.Reasoning = reasoning
+			if errors.Is(ev.Err, provider.ErrCutStream) {
+				// Partial text stands; the model re-issues next turn with guidance.
+				return msg, fmt.Errorf("%w: the model response was cut off mid-stream — re-send your request; partial output was kept in the transcript", ErrCutStream)
+			}
+			return msg, ev.Err
+		}
+	}
+	// Channel closed without a terminal event: treat as cut stream.
+	msg.Content = content
+	msg.Meta.Reasoning = reasoning
+	return msg, fmt.Errorf("%w: provider stream ended unexpectedly", ErrCutStream)
+}
+
+// execCall runs one tool call and appends its tool-result message.
+func (e *Engine) execCall(ctx stdctx.Context, sess *session.Session, call provider.ToolCall) error {
+	if call.ID == "" {
+		call.ID = fmt.Sprintf("call_%d", time.Now().UnixNano())
+	}
+	if e.L != nil {
+		e.L.ToolStart(call)
+	}
+	start := time.Now()
+
+	result, err := e.dispatch(ctx, call)
+	dur := time.Since(start).Milliseconds()
+	out, truncated := tools.Cap(result, e.Cfg.MaxToolOutputBytes)
+
+	if err != nil {
+		out = "Error: " + err.Error() // guidance register, per spec §4
+	}
+	if e.L != nil {
+		e.L.ToolResult(call, out, dur)
+	}
+
+	meta := &provider.Meta{At: time.Now(), DurationMS: dur, Truncated: truncated}
+	return sess.Append(provider.Message{
+		Role:       provider.RoleTool,
+		Content:    out,
+		ToolCallID: call.ID,
+		ToolName:   call.Name,
+		Meta:       meta,
+	})
+}
+
+// dispatch resolves and executes a tool call, translating every failure
+// mode into guidance the model can act on within the same turn.
+func (e *Engine) dispatch(ctx stdctx.Context, call provider.ToolCall) (string, error) {
+	if call.ParseErr != "" {
+		return "", fmt.Errorf("%s (the raw text was: %q) — re-issue the tool call with complete, valid JSON arguments", call.ParseErr, call.RawArgs)
+	}
+	tool, ok := e.Tools.Get(call.Name)
+	if !ok {
+		avail := make([]string, 0, 4)
+		for _, d := range e.Tools.Definitions() {
+			avail = append(avail, d.Name)
+		}
+		return "", fmt.Errorf("unknown tool %q. Available tools: %v — use one of those", call.Name, avail)
+	}
+	return tool.Exec(ctx, call.Args)
+}
+
+// ErrCutStream mirrors provider.ErrCutStream for engine consumers.
+var ErrCutStream = provider.ErrCutStream
+
+func names(defs []provider.ToolDef) []string {
+	out := make([]string, len(defs))
+	for i, d := range defs {
+		out[i] = d.Name
+	}
+	return out
+}

@@ -1,1 +1,81 @@
 # omni-harness
+
+A speed-first, local-first AI agent harness — your own "DeepSeek Harness" / "Hermes" style stack, built around local models served by Ollama or vLLM.
+
+## What it is
+
+A harness is everything between a raw model API and the user: the agent loop, tools,
+context management, safety, streaming UI, and extension points. omni-harness implements
+those layers with two priorities:
+
+- **Speed** — compiled core, streaming-first I/O, no runtime startup tax in the hot path.
+- **Local-first** — the primary (day-one) target is a local Ollama/vLLM endpoint; cloud
+  APIs are a later adapter, not a dependency.
+
+## The hybrid stack (the one-sentence answer)
+
+Yes, a polyglot harness is normal — the trick is to split by **process boundary** at the
+UI/IPC edge, not by module inside the agent loop. omni-harness is planned as:
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  UI layer (TUI + GUI client)          → Rust + ratatui (TUI)    │
+│                                        + a web GUI client later  │
+│                     ▲ IPC: one JSON-RPC protocol, three transports │
+│  CORE (single process)               → Go: loop, tools, context, │
+│    provider client, permissions, session store, plugin host       │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+- **Go core** — the agent loop, tool execution, context compaction, HTTP/SSE provider
+  clients, session persistence. Goroutines fit the "stream tokens + run tools concurrently"
+  shape natively; the whole ecosystem is one `go get` away; deployment is one binary.
+- **Rust TUI** — ratatui gives the fastest terminal rendering available and the TUI is a
+  pure *client* of the core over IPC, so Rust stays out of the agent loop entirely.
+- **Optional future pieces** — a web GUI (client of the same IPC), and tiny Python
+  sidecar scripts only for evals/tokenizer work. Nothing in the hot path depends on an
+  interpreted runtime.
+
+Adding a language later is additive if — and only if — the IPC protocol is defined in v0.1.
+That is why the plan below sequences the protocol before either UI.
+
+## Documentation map
+
+| Doc | What it covers |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, process model, IPC protocol, data flow, directory layout |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Milestones v0.0 → v1.0 with acceptance criteria |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | The decision log (language split, chat format, safety, …) |
+| [docs/specs/agent-loop.md](docs/specs/agent-loop.md) | The core loop, message model, error-as-guidance rules |
+| [docs/specs/providers-local.md](docs/specs/providers-local.md) | Ollama/vLLM adapter design, tool-call parsing, streaming |
+
+## Status
+
+**v0.0 implemented** (see docs/ROADMAP.md): OpenAI-dialect provider adapter (vLLM / LM
+Studio / tensorfold-compatible, streaming + tool calls + reasoning passthrough),
+scripted fake provider, agent engine, builtin tools (`read_file`, `write_file`,
+`run_command`), JSONL session store, headless CLI, and unit tests. Awaiting first
+compile on a machine with Go installed.
+
+## Quickstart
+
+```powershell
+# one-time: install Go 1.22 or newer
+winget install GoLang.Go        # or download from https://go.dev/dl/
+
+# verify the toolchain and the suite
+go test ./...
+
+# point at your endpoint (defaults to http://192.168.50.206:8888/v1)
+go run ./cmd/omni models
+
+# first end-to-end agent task
+go run ./cmd/omni run "Create hello.txt containing 'hi from omni', then read it back to verify."
+
+# build the real binary
+go build -o bin/omni.exe ./cmd/omni
+```
+
+Configuration via environment: `OMNI_BASE_URL`, `OMNI_API_KEY`, `OMNI_MODEL`,
+`OMNI_MAX_STEPS`, `OMNI_SESSIONS`. Transcripts land in `.omni/sessions/*.jsonl` —
+they record exactly what the model saw.

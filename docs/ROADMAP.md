@@ -1,0 +1,73 @@
+# omni-harness — Roadmap
+
+Each milestone has a ship criterion — "done" means a human used it, not that code exists.
+
+## v0.0 — Bootstrap (first week)
+- [ ] `go.mod`, `cmd/omni` builds; `make test` green; CI runs it.
+- [ ] Provider interface + **vLLM adapter only** (OpenAI dialect, the superset — see
+      docs/specs/providers-local.md for why vLLM precedes Ollama).
+- [ ] Agent loop per docs/specs/agent-loop.md with 3 tools: `read_file`, `write_file`,
+      `run_command` (exec, timeout, output cap; no sandboxing yet).
+- [ ] JSONL session store; `omni run "task"` headless.
+- **Ship criterion:** a fresh model session reads a file, edits it, verifies with a
+  command — end to end, one turn chain, against a local vLLM endpoint.
+
+## v0.1 — Honest CLI
+- [ ] Streaming REPL: token deltas printed live; Ctrl-C = soft interrupt at tool
+      boundary (history preserved, session resumable).
+- [ ] Tool events in the stream (`▸ run_command …`, `✓ 1.2s, 340B`).
+- [ ] Config file + env (`OMNI_BASE_URL`, model, max_steps, output caps).
+- **Ship criterion:** a 10-minute multi-tool task is comfortable to watch and can be
+  interrupted and resumed without losing the transcript.
+
+## v0.2 — Context management (the quality milestone)
+- [ ] Token accounting (per-message; provider-reported where available, heuristic fallback).
+- [ ] Tool-output truncation with a "truncated, here's how to see more" suffix.
+- [ ] History compaction: keep system + recent turns; summarize evicted middle into a
+      running "so far" note; compaction events recorded in the transcript.
+- **Ship criterion:** a 50-step task completes without the model losing earlier
+  decisions (spot-checkable in the JSONL transcript).
+
+## v0.3 — IPC + Rust TUI (the hybrid milestone)
+- [ ] JSON-RPC server (stdio first, then named pipe/UDS) per ARCHITECTURE §3, with
+      `initialize` protocol handshake.
+- [ ] Rust crate `tui/`: ratatui; connects over stdio; renders streaming text, tool
+      events, approval prompts, interrupt; session picker on startup.
+- **Ship criterion:** `omni serve` + `omni tui` as separate processes; kill the TUI
+  mid-turn, restart it, reconnect to the same live session.
+
+## v0.4 — Safety model
+- [ ] Permission levels per tool (read-only / workspace-write / approval-required).
+- [ ] Workspace confinement for writes; absolute-path + symlink-escape checks.
+- [ ] Approval prompts over IPC (allow-once / allow-for-session / deny-with-guidance).
+- [ ] `run_command` deny-list gates (explicit user config), working-directory pinning.
+- **Ship criterion:** a model attempting `rm -rf` outside the workspace is stopped by
+  default and the transcript shows the denial as recoverable guidance.
+
+## v0.5 — Ollama adapter + adapter conformance suite
+- [ ] Ollama native adapter (its own `/api/chat` shape and tool format) — see spec.
+- [ ] Provider conformance suite: scripted scenarios (text-only, single tool, parallel
+      tools, malformed tool call, stream cut mid-tool-call) run against every adapter.
+- **Ship criterion:** adding a new local endpoint = implementing the interface + passing
+  the suite, with zero engine changes.
+
+## v0.6 — Depth
+- [ ] Sub-agents (fresh context, tool-scoped, result returned as one message).
+- [ ] Skills: markdown instruction packs loaded on demand into context.
+- [ ] Session search + fork/resume-from-any-message.
+- [ ] Optional SQLite store behind the same interface.
+
+## v0.7 — GUI client + maturity
+- [ ] Web GUI as a third client of the same IPC (stack chosen then; e.g. Tauri + Rust).
+- [ ] Background jobs (long-running commands with polling instead of blocking).
+- [ ] Eval harness: replay stored transcripts against new prompts/adapters; score with
+      scripted assertions (file changed correctly, command succeeded, within N steps).
+- **v1.0 ship criterion:** someone who is not you completes a real task on their machine
+  using only the README.
+
+## Explicit non-goals (v1.0)
+- Multi-agent teams with shared task boards (design for it, don't build it).
+- Plugin marketplace / third-party UI plugins.
+- Fine-tuning, eval-grid orchestration, anything model-training adjacent.
+- Windows-native sandboxing beyond workspace checks (defer; macOS/Linux seatbelt/
+  landlock primitives when they block a real need).

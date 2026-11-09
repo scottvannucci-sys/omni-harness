@@ -1,0 +1,128 @@
+// Package session persists transcripts as append-only JSONL: one header line,
+// then one line per message — exactly what the model saw, post-truncation.
+// Crash-safe by construction; grep-able; the transcript doubles as eval input.
+package session
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"omni-harness/internal/provider"
+)
+
+// Session is one conversation: an open JSONL file plus its in-memory history.
+type Session struct {
+	ID        string
+	Messages  []provider.Message
+	TotalIn   int
+	TotalOut  int
+
+	path string
+	file *os.File
+}
+
+type header struct {
+	Type      string    `json:"type"`
+	ID        string    `json:"id"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type envelope struct {
+	Type    string           `json:"type"` // "msg"
+	Message provider.Message `json:"message"`
+}
+
+// NewID is a sortable, human-readable session id.
+func NewID() string {
+	now := time.Now()
+	return now.Format("20060102-150405") + "-" + fmt.Sprintf("%04x", now.UnixNano()&0xffff)
+}
+
+// Create opens a new session file under dir and writes the header line.
+func Create(dir string) (*Session, error) {
+	id := NewID()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, id+".jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	s := &Session{ID: id, path: path, file: f}
+	if err := s.writeLine(header{Type: "header", ID: id, CreatedAt: time.Now()}); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Load reopens an existing session file and replays its messages.
+func Load(path string) (*Session, error) {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	s := &Session{ID: strings.TrimSuffix(filepath.Base(path), ".jsonl"), path: path, file: f}
+
+	rf, err := os.Open(path)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	defer rf.Close()
+	sc := bufio.NewScanner(rf)
+	sc.Buffer(make([]byte, 0, 64<<10), 32<<20)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var h header
+		if json.Unmarshal(line, &h) == nil && h.Type == "header" {
+			continue
+		}
+		var env envelope
+		if err := json.Unmarshal(line, &env); err != nil {
+			return nil, fmt.Errorf("session %s: corrupt line: %v", path, err)
+		}
+		if env.Type == "msg" {
+			s.record(&env.Message)
+		}
+	}
+	return s, sc.Err()
+}
+
+// Append stores a message: memory, then disk (disk failure is fatal to the turn).
+func (s *Session) Append(m provider.Message) error {
+	if err := s.writeLine(envelope{Type: "msg", Message: m}); err != nil {
+		return err
+	}
+	s.record(&m)
+	return nil
+}
+
+func (s *Session) record(m *provider.Message) {
+	s.Messages = append(s.Messages, *m)
+	if m.Meta != nil {
+		s.TotalIn += m.Meta.InputTokens
+		s.TotalOut += m.Meta.OutputTokens
+	}
+}
+
+func (s *Session) writeLine(v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	s.file.Write(append(data, '\n'))
+	return s.file.Sync()
+}
+
+// Close flushes and closes the file.
+func (s *Session) Close() error { return s.file.Close() }

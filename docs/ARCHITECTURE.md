@@ -1,0 +1,139 @@
+# omni-harness — Architecture
+
+Status: draft v1 (planning phase). Changes go through docs/DECISIONS.md.
+
+## 1. Layer model
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ L5  Surfaces      TUI (Rust) · GUI client (later) · headless CLI     │
+├──────────────────────────────────────────────────────────────────────┤
+│ L4  IPC           one JSON-RPC 2.0 protocol; stdio · UDS · TCP       │
+├──────────────────────────────────────────────────────────────────────┤
+│ L3  Agent engine  loop · turn/state machine · interrupt · goals      │
+├──────────────────────────────────────────────────────────────────────┤
+│ L2  Context       system-prompt assembly · truncation · compaction   │
+├──────────────────────────────────────────────────────────────────────┤
+│ L1  Tools         registry · dispatcher · permissions · sandboxing   │
+├──────────────────────────────────────────────────────────────────────┤
+│ L0  Providers     Ollama · vLLM (OpenAI-dialect) · (cloud, later)    │
+└──────────────────────────────────────────────────────────────────────┘
+        Session store (SQLite/JSONL) and config live under L3, shared.
+```
+
+Rule: each layer may only call the layer below it. Surfaces never talk to providers;
+tools never open SSE streams. This is what keeps the hybrid language split clean.
+
+## 2. Process model
+
+Exactly **one core process**, N surface processes.
+
+- `omni serve` — the core. Owns: agent loop, tools, context, sessions, provider clients.
+  Long-lived; survives UI disconnects (a TUI crash must never kill a running agent).
+- `omni tui` (and later `omni gui`) — pure clients. Render state, send commands.
+- `omni run "task"` — headless one-shot: boots the core in-process, prints, exits.
+  Uses the *same* code path as serve; only the transport differs.
+
+Why single-core-process: tools share state (working directory, approvals, sessions);
+two processes would need distributed coordination for no benefit. The split that pays
+is core/UI, because UI churn (re-layouts, experiments) must not risk agent state.
+
+## 3. IPC protocol (the contract that enables the language split)
+
+JSON-RPC 2.0 over stdio (v0.2), Unix domain socket / named pipe and localhost TCP (v0.3).
+
+Messages, in order of implementation:
+
+| Direction | Message | Notes |
+|---|---|---|
+| C→S | `session.new` / `session.resume` | returns session id + replayed transcript |
+| C→S | `turn.submit` | user text or approved action; **idempotency key** required |
+| C→S | `turn.interrupt` | soft-interrupt: stop at next tool boundary, keep history |
+| C→S | `approval.respond` | answer a pending approval prompt |
+| S→C | `stream.delta` | token deltas, coalesced (≤ ~30/s) to protect TUI throughput |
+| S→C | `tool.event` | call started / finished (+ truncated preview of result) |
+| S→C | `approval.request` | opens the prompt; turn is suspended until respond |
+| S→C | `state.snapshot` | full serializable view; sent on connect and after gaps |
+| S→C | `turn.complete` | final text, usage, exit reason (done/interrupted/max-steps/error) |
+
+Rules:
+
+1. **Snapshot, not log-replay.** The client renders `state.snapshot` and then applies
+   deltas. After any disconnect or sequence gap: resnapshot. Never "catch up" a GUI by
+   replaying events — it is the #1 source of ghost state in agent UIs.
+2. **Versioned day one.** `initialize` handshake exchanges `{protocol: 1}`. Unknown
+   server method → client ignores; unknown client method → server errors. Additive
+   evolution only; bump the number on breaking changes.
+3. **Every tool result that crosses IPC is size-capped** (e.g. 8 KB preview). Full text
+   lives in the session store; the UI fetches on demand (`tool.result` query).
+
+## 4. Data flow of one turn
+
+```
+user text ─▶ turn.submit ─▶ [context: system + trimmed history + tools]
+                                   │
+                                   ▼
+                        provider stream (SSE) ──deltas──▶ UI
+                                   │
+                     ┌─ text only ─┘
+                     ▼
+             turn.complete (done)
+                     │
+             tool_calls present
+                     ▼
+        permission check (auto / ask / deny)  ──ask──▶ approval.request ⇄ respond
+                     ▼
+        dispatch tools concurrently ──results capped & formatted as guidance──┐
+                     ▼                                                        │
+        append assistant msg + tool msgs to history ◀─────────────────────────┘
+                     ▼
+              loop (bounded by max_steps)
+```
+
+Interrupt contract: `turn.interrupt` takes effect at the next tool boundary (never
+mid-write); partial assistant text stays in history with an interrupt marker; the
+session remains resumable.
+
+## 5. Session store
+
+- Append-only JSONL per session under `~/.omni-harness/sessions/` (one file per session:
+  header line, then one message per line, then footer). Crash-safe by construction;
+  SQLite is a v0.6+ upgrade if query needs appear (search, cost analytics).
+- Store **exactly what the model saw** (post-truncation), plus out-of-band metadata
+  (tool exit codes, timings, token counts) as sidecar fields. "Replay" must reproduce
+  the conversation bit-for-bit — this is the harness's black-box recorder and the basis
+  of any future eval suite.
+
+## 6. Directory layout (Go core + Rust TUI)
+
+```
+omni-harness/
+├── cmd/omni/            main entry: serve | tui | run (Go)
+├── internal/
+│   ├── engine/          agent loop, turn state machine        (L3)
+│   ├── context/         prompt assembly, compaction           (L2)
+│   ├── tools/           registry, builtin tools, permissions  (L1)
+│   ├── provider/        provider interfaces + ollama, vllm    (L0)
+│   ├── ipc/             JSON-RPC server + method registry     (L4)
+│   └── session/         JSONL store, resume                   (L3)
+├── tui/                 Rust crate (ratatui client)           (L5)
+├── docs/                this documentation
+└── go.mod
+```
+
+The `internal/` boundary is not cosmetic: `tools` importing `provider` should fail
+review. Layers talk downward through small interfaces defined at the *consumer*
+(`engine` defines what it needs from `provider`; `provider` implements it).
+
+## 7. Cross-cutting principles
+
+- **The loop is dumb.** Intelligence lives in prompts, tool descriptions, and the
+  guidance appended to tool results. No `if model says X` heuristics.
+- **Errors are guidance.** Every user-visible/tool-visible error is phrased to teach
+  the model the recovery path. Raw stack traces never enter the conversation.
+- **Everything streams.** Tokens, tool events, state — nothing waits for a turn to
+  finish before the UI can show it.
+- **Local-first, cloud-compatible.** vLLM's OpenAI dialect is the superset adapter;
+  Ollama's native API is the convenience path. Neither may require an account.
+- **The protocol is the product boundary.** Any new language/runtime joins as a new
+  client of L4, never as a new module inside the core.

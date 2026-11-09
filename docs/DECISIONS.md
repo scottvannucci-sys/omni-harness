@@ -1,0 +1,15 @@
+# omni-harness — Decision log
+
+One row per decision that would be expensive to reverse. Newest at the bottom.
+Format: **Decision** — why — what we gave up — revisit trigger.
+
+| # | Date | Decision | Why | Trade-off accepted | Revisit when |
+|---|------|----------|-----|--------------------|--------------|
+| 1 | 2026-11-08 | Hybrid stack: **Go core + Rust TUI**, split at the IPC boundary | Speed in both compiled layers; goroutines fit streaming + concurrent tool exec; ratatui is the fastest TUI stack; each language stays in its strength zone | Two toolchains, two build pipelines; IPC protocol must be designed up front | A single-language path proves faster to iterate while quality still meets the bar (unlikely) |
+| 2 | 2026-11-08 | Local-first providers: **vLLM (OpenAI dialect) first**, Ollama second, cloud last | vLLM speaks the OpenAI-dialect superset, so the first adapter becomes a reusable OpenAI-compatible base (LM Studio, llama.cpp server, cloud later); Ollama's native API is a thin second adapter | Day-one setup is slightly harder than `ollama pull` | Never — order is cheap to keep |
+| 3 | 2026-11-08 | **Native tool-calling only** for v0.x; no text-convention fallback | All local serving stacks targeted (vLLM, Ollama ≥0.4) support tool call fields; parsing `<tool_call>` text formats is high-effort/high-bug for marginal model coverage | Very old/small local models without native tool support are out of scope | A priority user model proves tool-capable only via text conventions |
+| 4 | 2026-11-08 | Single core process, N UI clients; UI never owns agent state | Tools share cwd/approvals/sessions; a UI crash must not kill a running turn | One more IPC layer to build before any UI exists | Never — this is the harness-kernel pattern every mature harness converges on |
+| 5 | 2026-11-08 | JSON-RPC 2.0 over stdio → named pipe/UDS; snapshot-plus-delta state model; protocol versioned day one | Language-agnostic, debuggable with plain files/nc, survives UI reconnects | Slightly more ceremony than a bespoke socket protocol | If GUI needs exceed it (binary chunks, large file transfer) — extend, don't replace |
+| 6 | 2026-11-08 | Session store: **append-only JSONL** recording exactly what the model saw | Crash-safe by construction; grep-able; the transcript *is* the eval replay format; zero dependencies | No random access / querying until (optional) SQLite in v0.6 | Query needs appear (search, cost dashboards) |
+| 7 | 2026-11-08 | Errors and truncations are **guidance text**, never raw dumps; intelligence lives in prompts/messages, not loop `if` branches | The model corrects behavior from well-phrased feedback; keeps the loop dumb and portable across providers | Slightly more care writing tool error paths | Never — this is the core design belief |
+| 8 | 2026-11-08 | Web GUI deferred to v0.7, built as a third IPC client | GUI churn must not destabilize the engine; the protocol contract makes it additive | No GUI for the first ~6 milestones | Sooner only if the TUI blocks a real workflow |
