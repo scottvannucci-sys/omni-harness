@@ -3,9 +3,23 @@ omni-harness
 
 A speed-first, local-first AI agent harness — your own "DeepSeek Harness" / "Hermes" style stack, built around local models served by Ollama or vLLM.
 
-**Status: v0.2** — context management (calibrated token estimation, auto context
-window, rolling summaries with whole-turn eviction) on top of the v0.1 CLI (streaming
-REPL, resume, soft interrupts) and verified v0.0 core.
+**Status: v0.3** — the hybrid milestone: `omni serve` speaks a JSON-RPC protocol
+(stdio / Unix socket / loopback TCP) and the Rust/ratatui TUI in [tui/](tui/) is a
+pure protocol client (kill it mid-turn and reconnect to the live session). On top of
+v0.2 context management and the v0.1 CLI (streaming REPL, resume, soft interrupts).
+
+## Using the split (v0.3)
+
+```powershell
+# terminal 1 — the engine
+go run ./cmd/omni serve --tcp 127.0.0.1:8421
+
+# terminal 2 — the TUI client (Rust; see tui/README for building)
+tui\target\debug\omni-tui.exe 127.0.0.1:8421
+
+# wire-level debugging / scripting without the TUI
+go run ./cmd/omni ipc-client -tcp 127.0.0.1:8421 -script "init; new; submit=say hi"
+```
 
 ## What it is
 
