@@ -58,12 +58,24 @@ Each milestone has a ship criterion — "done" means a human used it, not that c
       live turn via `turn.interrupt` (clean guidance + `turn interrupted`).
 
 ## v0.4 — Safety model
-- [ ] Permission levels per tool (read-only / workspace-write / approval-required).
-- [ ] Workspace confinement for writes; absolute-path + symlink-escape checks.
-- [ ] Approval prompts over IPC (allow-once / allow-for-session / deny-with-guidance).
-- [ ] `run_command` deny-list gates (explicit user config), working-directory pinning.
-- **Ship criterion:** a model attempting `rm -rf` outside the workspace is stopped by
-  default and the transcript shows the denial as recoverable guidance.
+- [x] Permission levels per tool (read-only / workspace-write / approval-required),
+      failing closed for undeclared tools.
+- [x] Workspace confinement for writes; absolute-path + traversal + symlink-escape
+      checks (`Env.Constrain`); refusals are guidance.
+- [x] Approval prompts: engine `Approver` (allow-once / allow-for-session /
+      deny-with-guidance), session grants cleared per session, headless
+      default-deny (`omni run -auto-approve` bypasses asking only).
+- [x] `run_command` deny-list gates: built-in catastrophic-shape patterns +
+      config/env user patterns; the gate is absolute (runs before grants and
+      any approver).
+- [x] Approvals over IPC (`approval.request` broadcast / `approval.respond`),
+      chat stdin prompts ([y]a/n), TUI approval banner (y/a/n keys).
+- **Ship criterion (met, live-verified):** a deny-listed command (forced via a
+  user pattern so the model could not self-refuse first) was stopped by default,
+  recorded as a denied tool result, and the model adapted by proposing a
+  different approach instead of retrying; allow-once and deny decisions were
+  exercised across two IPC clients (approve in client B, turn continues in
+  client A), and chat approvals answered at the terminal.
 
 ## v0.5 — Ollama adapter + adapter conformance suite
 - [ ] Ollama native adapter (its own `/api/chat` shape and tool format) — see spec.

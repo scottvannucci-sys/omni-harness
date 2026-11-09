@@ -3,10 +3,15 @@ omni-harness
 
 A speed-first, local-first AI agent harness — your own "DeepSeek Harness" / "Hermes" style stack, built around local models served by Ollama or vLLM.
 
-**Status: v0.3** — the hybrid milestone: `omni serve` speaks a JSON-RPC protocol
-(stdio / Unix socket / loopback TCP) and the Rust/ratatui TUI in [tui/](tui/) is a
-pure protocol client (kill it mid-turn and reconnect to the live session). On top of
-v0.2 context management and the v0.1 CLI (streaming REPL, resume, soft interrupts).
+**Status: v0.4** — safety model: permission levels, workspace confinement with
+symlink-escape checks, an absolute command deny-list, and human approval prompts
+(chat stdin, TUI y/a/n banner, or any second IPC client via `approval.respond`).
+On top of v0.3 (Go engine + JSON-RPC protocol + Rust TUI), v0.2 context management,
+and the v0.1 CLI.
+
+Headless runs are default-deny: `omni run "task"` refuses commands with guidance;
+`-auto-approve` bypasses *asking* (never the deny-list). Deny patterns are
+configurable (`safety.command_deny_patterns` / `OMNI_COMMAND_DENY_PATTERNS`).
 
 ## Using the split (v0.3)
 

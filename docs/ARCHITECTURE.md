@@ -135,3 +135,6 @@ review. Layers talk downward through small interfaces defined at the *consumer*
   Ollama's native API is the convenience path. Neither may require an account.
 - **The protocol is the product boundary.** Any new language/runtime joins as a new
   client of L4, never as a new module inside the core.
+- **Safety gates are ordered and absolute.** Deny-list → session grants → human
+  approver (docs/specs/safety.md); no flag or grant bypasses the deny-list, and
+  refusals are recorded as guidance the model can act on.

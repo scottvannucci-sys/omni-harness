@@ -1,0 +1,97 @@
+# Spec: Safety model (permissions, confinement, approvals)
+
+Target milestone: v0.4. Owners: `internal/tools` (classification, confinement,
+deny-list), `internal/engine` (approval flow), surfaces (human decision UIs).
+
+## 1. Permission levels
+
+Every tool declares one level via `tools.Permissioned`; unregistered levels
+fail closed to approval-required.
+
+| Level | Tool | Policy |
+|---|---|---|
+| read-only | `read_file` | always allowed (reads are not confined in v0.4 — seeing is safe) |
+| workspace-write | `write_file` | hard-confined to the workspace, no approval path |
+| approval-required | `run_command` | deny-list → grants → human approver |
+
+## 2. Workspace confinement (`Env.Constrain`)
+
+- Relative paths resolve against the workspace; absolute paths must land inside.
+- Traversal (`..`) is handled by path algebra; **symlink escapes** are caught by
+  resolving the deepest *existing* prefix of the target (`EvalSymlinks` fails on
+  non-existent tails, which is exactly where an escape would hide) and comparing
+  against the resolved workspace.
+- Violations return guidance: `… is outside the workspace (…) — writes are
+  confined…; ask the user to move the target or work inside it`.
+
+## 3. The command deny-list (absolute gate)
+
+- Built-in patterns: filesystem-root destroys (`rm -rf /`, `Remove-Item C:\`,
+  `del /f /s c:\`, `rd /s /q c:\`), `format`, `mkfs`, host power control, fork
+  bombs, raw disk writes (`dd of=/dev/…`), root lockout (`chmod -R 000 /`).
+- User patterns via config `safety.command_deny_patterns` / env
+  `OMNI_COMMAND_DENY_PATTERNS` (comma-separated), matched case-insensitively;
+  invalid patterns fail at startup.
+- The deny-list runs **before** grants and **before** any approver —
+  `--auto-approve` cannot bypass it. Denials are guidance tool results
+  (`Meta.Denied`), phrased so the model proposes a narrower action instead of
+  retrying. Live-verified: the model explicitly refused to route around the
+  gate.
+
+Note: workspace-*local* destructive commands (e.g. deleting a build directory)
+are deliberately NOT deny-listed — those are exactly what approvals are for.
+
+## 4. The approval flow (engine)
+
+`engine.Approver` interface: `RequestApproval(ctx, {Tool, Summary}) (Decision, error)`
+with `allow_once | allow_session | deny`. Order in `policyGate`:
+
+1. deny-list (absolute),
+2. session grants (`allow_session` keyed by tool name; cleared on
+   `ClearGrants()` — chat sets fresh grants per invocation),
+3. headless default-deny when no approver is installed — guidance names the
+   three ways to get decisions (`chat`, `serve`, `run -auto-approve`),
+4. the approver. Turn suspension honors `ctx` cancellation: interrupting
+   while waiting records `…the action was NOT executed` and returns
+   `ErrInterrupted`.
+
+Denied/refused outcomes are always recorded as tool messages (the transcript
+stays provider-valid: an assistant tool_call must be answered), with
+`Meta.Denied: true` for programmatic audit.
+
+## 5. Approvals over IPC
+
+- S→C notification `approval.request {tool, summary}` broadcast to all
+  connections; reconnecting clients get `{status:"pending"}` on resume.
+- C→S `approval.respond {decision}`; at most one pending request; answering
+  returns `{delivered: true|false}`.
+- `turn.interrupt` closes a pending request (the waiting approver sees an
+  error → "NOT executed" guidance) — an approval can never wedge a dead turn.
+- `omni ipc-client -script "approve=allow_once"` drives it from any second
+  client. Live-verified both directions.
+
+## 6. Surfaces
+
+- **chat** — `stdinApprover`: `[y] once / [a] session / [n] decline` at the
+  terminal; Ctrl-C during the prompt interrupts the turn.
+- **serve + TUI** — the TUI renders a red `⚠ APPROVAL …` banner in the input
+  title; `y`/`a`/`n` answer, other keys are suppressed while pending.
+- **run (headless)** — default-deny; `-auto-approve` bypasses *asking only*.
+
+## 7. Config
+
+```json
+{ "safety": { "command_deny_patterns": ["nuke-the-server"] } }
+```
+
+Env: `OMNI_COMMAND_DENY_PATTERNS` (comma-separated regex fragments).
+
+## 8. Known limits (v0.4)
+
+- Reads are unconfined by design; a future `allowed_roots` read policy can
+  tighten this without breaking the model.
+- Approval identity is "whoever is attached" — fine for single-user local
+  use; multi-user needs auth (noted in DECISIONS #11).
+- The deny-list is pattern-based, not an execution sandbox: it stops known
+  catastrophic shapes, not arbitrary cleverness. Real isolation (JOB objects,
+  seatbelt/landlock) remains future work (ROADMAP non-goal for v1.0).
