@@ -97,6 +97,11 @@ fn run_tui(
 
         if event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? {
             if let Event::Key(k) = event::read().map_err(|e| e.to_string())? {
+                // Windows terminals deliver press AND release events; handling
+                // both doubled every keystroke. Act on presses only.
+                if k.kind != crossterm::event::KeyEventKind::Press {
+                    continue;
+                }
                 match (k.code, k.modifiers) {
                     (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                         if app.turn_running {
@@ -106,6 +111,8 @@ fn run_tui(
                             return Ok(());
                         }
                     }
+                    (KeyCode::PageUp, _) => app.page_up(),
+                    (KeyCode::PageDown, _) => app.page_down(),
                     // while an approval is pending, y/a/n answer it and
                     // everything else is ignored (Ctrl-C still interrupts)
                     _ if app.approval.is_some() => match k.code {
@@ -124,7 +131,6 @@ fn run_tui(
                         app.input.pop();
                     }
                     (KeyCode::Char(ch), m) => {
-                        // bare 'c' with control is handled above; everything printable lands in input
                         if m.is_empty() || m == KeyModifiers::SHIFT {
                             app.input.push(ch);
                         }

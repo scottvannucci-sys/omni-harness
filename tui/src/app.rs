@@ -22,7 +22,8 @@ pub struct App {
     pub input: String,
     pub status: String,
     pub turn_running: bool,
-    pub scroll: u16,
+    /// lines of scrollback from the bottom (0 = follow the stream)
+    pub scroll_back: u16,
     /// pending approval: (tool, args summary) — y/a/n keys answer it
     pub approval: Option<(String, String)>,
     stream_buf: String,
@@ -86,7 +87,7 @@ impl App {
             input: String::new(),
             status: "idle".into(),
             turn_running: false,
-            scroll: 0,
+            scroll_back: 0,
             approval: None,
             stream_buf: String::new(),
         }
@@ -114,7 +115,6 @@ impl App {
                 ]));
             }
         }
-        self.scroll_to_bottom();
     }
 
     fn push_stream(&mut self, text: &str) {
@@ -128,7 +128,6 @@ impl App {
             last.spans.push(Span::raw(text.to_string()));
         }
         self.stream_buf.push_str(text);
-        self.scroll_to_bottom();
     }
 
     fn close_stream(&mut self) {
@@ -136,11 +135,17 @@ impl App {
             self.lines.push(Line::from(Span::raw(String::new())));
         }
         self.stream_buf.clear();
-        self.scroll_to_bottom();
     }
 
-    fn scroll_to_bottom(&mut self) {
-        self.scroll = u16::MAX; // render clamps
+    /// Scrolling: the viewport is anchored to the bottom when scroll_back is
+    /// 0 (auto-follow); PageUp/PageDown move the window. New content never
+    /// yanks the view while the user is scrolled up.
+    pub fn page_up(&mut self) {
+        self.scroll_back = self.scroll_back.saturating_add(10);
+    }
+
+    pub fn page_down(&mut self) {
+        self.scroll_back = self.scroll_back.saturating_sub(10);
     }
 
     /// Drain pending notifications; returns exit signal on turn error.
@@ -234,19 +239,29 @@ impl App {
     }
 }
 
+/// Viewport start index: the transcript pane shows the last
+/// (visible_height + scroll_back) lines, clamped to the top of the buffer.
+/// Pure function so the scrolling contract is unit-testable.
+fn viewport_start(total: usize, visible: usize, scroll_back: u16) -> usize {
+    total.saturating_sub(visible + scroll_back as usize)
+}
+
 /// One full-frame render.
 pub fn render(t: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> std::io::Result<()> {
-    let max = app.lines.len().saturating_sub(1) as u16;
-    if app.scroll == u16::MAX || app.scroll > max {
-        app.scroll = max;
-    }
+    let visible = t.size()?.height.saturating_sub(4) as usize; // input box + border
+    let start = viewport_start(app.lines.len(), visible, app.scroll_back);
+    let visible_lines: Vec<Line> = app.lines.iter().skip(start).cloned().collect();
+    let scroll_hint = if app.scroll_back > 0 {
+        format!(" · scrollback {} lines (PgDn to follow)", app.scroll_back)
+    } else {
+        String::new()
+    };
     t.draw(|f| {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(3)])
             .split(f.area());
-        let visible: Vec<Line> = app.lines.iter().skip(app.scroll as usize).cloned().collect();
-        let para = Paragraph::new(visible)
+        let para = Paragraph::new(visible_lines)
             .block(Block::default().borders(Borders::NONE));
         f.render_widget(para, chunks[0]);
 
@@ -261,7 +276,7 @@ pub fn render(t: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> std:
             )
         } else {
             Span::styled(
-                format!(" {} · {} ", app.model, app.status),
+                format!(" {} · {}{} ", app.model, app.status, scroll_hint),
                 Style::default().fg(Color::DarkGray),
             )
         };
@@ -270,6 +285,27 @@ pub fn render(t: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> std:
         f.render_widget(input, chunks[1]);
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_follows_bottom_and_reaches_top() {
+        let total = 100;
+        let visible = 10;
+        // follow mode: the newest `visible` lines
+        assert_eq!(viewport_start(total, visible, 0), 90);
+        // one page up: skips the newest 10
+        assert_eq!(viewport_start(total, visible, 10), 80);
+        // huge scroll_back clamps to the first line — the whole history is reachable
+        assert_eq!(viewport_start(total, visible, u16::MAX), 0);
+        // tiny buffer: start stays at 0
+        assert_eq!(viewport_start(5, visible, 0), 0);
+        // regression for the v0.3 bug: start must never equal total (empty pane)
+        assert!(viewport_start(total, visible, 0) < total);
+    }
 }
 
 /// The picker shown before a session is chosen: sessions + [new].
@@ -303,6 +339,9 @@ pub fn pick_session(
         if crossterm::event::poll(Duration::from_millis(120)).map_err(|e| e.to_string())? {
             if let crossterm::event::Event::Key(k) = crossterm::event::read().map_err(|e| e.to_string())? {
                 use crossterm::event::{KeyCode, KeyModifiers};
+                if k.kind != crossterm::event::KeyEventKind::Press {
+                    return pick_session(t, client); // release/repeat: keep polling
+                }
                 match (k.code, k.modifiers) {
                     (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Err("quit".into()),
                     (KeyCode::Esc, _) => return Err("quit".into()),
