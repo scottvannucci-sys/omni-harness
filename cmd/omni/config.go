@@ -16,6 +16,7 @@ import (
 
 type fileConfig struct {
 	Provider struct {
+		Backend string `json:"backend"` // "openai" (default) | "ollama"
 		BaseURL string `json:"base_url"`
 		APIKey  string `json:"api_key"`
 		Model   string `json:"model"`
@@ -36,7 +37,8 @@ type fileConfig struct {
 }
 
 type cfg struct {
-	provider.OpenAIConfig // embedded: BaseURL, APIKey, Model
+	provider.OpenAIConfig        // embedded: BaseURL, APIKey, Model (openai dialect)
+	Backend               string // "openai" | "ollama"; selects the adapter
 	maxSteps              int
 	maxOutput             int
 	sessionsDir           string
@@ -63,6 +65,7 @@ func defaultBaseURL() string { return "http://192.168.50.206:8888/v1" }
 // values never clobber a higher-precedence layer.
 func loadConfig() cfg {
 	c := cfg{
+		Backend: "openai",
 		OpenAIConfig: provider.OpenAIConfig{
 			BaseURL: defaultBaseURL(),
 			APIKey:  "",
@@ -82,6 +85,9 @@ func loadConfig() cfg {
 			if err := json.Unmarshal(data, &fc); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: ignoring malformed %s: %v\n", path, err)
 			} else {
+				if v := strings.TrimSpace(fc.Provider.Backend); v != "" {
+					c.Backend = v
+				}
 				if v := strings.TrimSpace(fc.Provider.BaseURL); v != "" {
 					c.BaseURL = v
 				}
@@ -113,6 +119,9 @@ func loadConfig() cfg {
 	}
 
 	// environment wins over the file
+	if v := strings.TrimSpace(os.Getenv("OMNI_BACKEND")); v != "" {
+		c.Backend = v
+	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_BASE_URL")); v != "" {
 		c.BaseURL = v
 	}

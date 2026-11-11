@@ -85,7 +85,15 @@ Interrupting with Ctrl-C keeps the transcript written so far.
 
 // ---- shared construction ----
 
-func newProvider(c cfg) provider.Provider { return provider.NewOpenAI(c.OpenAIConfig) }
+func newProvider(c cfg) provider.Provider {
+	if c.Backend == "ollama" {
+		return provider.NewOllama(provider.OllamaConfig{
+			BaseURL: c.BaseURL,
+			Model:   c.Model,
+		})
+	}
+	return provider.NewOpenAI(c.OpenAIConfig)
+}
 
 // newEngineFor builds the engine with builtin tools rooted at workDir,
 // context-window management enabled (config value or auto-discovered from
@@ -119,6 +127,9 @@ func discoverContextWindow(c cfg) int {
 	if c.contextWindow > 0 {
 		return c.contextWindow
 	}
+	if c.Backend == "ollama" {
+		return discoverOllamaContextWindow(c)
+	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/models", nil)
 	if err != nil {
 		return 0
@@ -147,10 +158,43 @@ func discoverContextWindow(c cfg) int {
 	return list.Data[0].ContextLength
 }
 
-// resolveModel fills in the model id from the endpoint when unset.
+// discoverOllamaContextWindow asks /api/show for the model's context length.
+func discoverOllamaContextWindow(c cfg) int {
+	payload := fmt.Sprintf(`{"model":%q}`, c.Model)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Post(
+		strings.TrimRight(c.BaseURL, "/")+"/api/show", "application/json", strings.NewReader(payload))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "note: could not auto-discover the Ollama context window (%v); compaction disabled\n", err)
+		return 0
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	var show struct {
+		ModelInfo map[string]struct {
+			ContextLength int `json:"context_length"`
+		} `json:"model_info"`
+	}
+	if json.Unmarshal(body, &show) != nil {
+		fmt.Fprintln(os.Stderr, "note: could not read Ollama model_info; set engine.context_window to enable compaction")
+		return 0
+	}
+	for _, info := range show.ModelInfo {
+		if info.ContextLength > 0 {
+			return info.ContextLength
+		}
+	}
+	fmt.Fprintln(os.Stderr, "note: Ollama reports no context_length; set engine.context_window to enable compaction")
+	return 0
+}
+
+// resolveModel fills in the model id from the endpoint when unset:
+// /v1/models for the OpenAI dialect, /api/tags for Ollama.
 func resolveModel(c cfg) (string, error) {
 	if c.Model != "" {
 		return c.Model, nil
+	}
+	if c.Backend == "ollama" {
+		return resolveOllamaModel(c)
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/models", nil)
 	if err != nil {
@@ -177,6 +221,39 @@ func resolveModel(c cfg) (string, error) {
 		return "", fmt.Errorf("could not read a model list from %s/models — set OMNI_MODEL explicitly", c.BaseURL)
 	}
 	return list.Data[0].ID, nil
+}
+
+// resolveOllamaModel picks the first model from /api/tags, preferring ones
+// known to handle tool calling well.
+func resolveOllamaModel(c cfg) (string, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/api/tags", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return "", fmt.Errorf("could not list models at %s: %v — is `ollama serve` running? or set OMNI_MODEL explicitly", c.BaseURL, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	var tags struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &tags); err != nil || len(tags.Models) == 0 {
+		return "", fmt.Errorf("could not read a model list from %s/api/tags — set OMNI_MODEL explicitly (e.g. qwen3:32b)", c.BaseURL)
+	}
+	// prefer tool-capable families when present
+	for _, m := range tags.Models {
+		n := strings.ToLower(m.Name)
+		for _, family := range []string{"qwen", "llama3", "mistral", "hermes", "firefunction"} {
+			if strings.Contains(n, family) {
+				return m.Name, nil
+			}
+		}
+	}
+	return tags.Models[0].Name, nil
 }
 
 // sessionIDArg validates a user-supplied session id and returns its path.

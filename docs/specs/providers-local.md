@@ -52,41 +52,61 @@ is a second, smaller adapter rather than the foundation. Decision #2 in DECISION
 - Terminate SSE on `data: [DONE]`; treat connection drop mid-stream as a cut-stream
   event (engine spec §3), not a fatal error.
 
-## 4. Ollama adapter (v0.5)
+## 4. Ollama adapter (v0.5, `internal/provider/ollama.go`)
 
 - Endpoint: `POST {base_url}/api/chat` with `"stream": true` (NDJSON, one object per
   line — not SSE) and `"tools": [...]` in OpenAI-style schema.
-- Streaming shape: `message.content` accumulates text chunks; tool calls may arrive as
-  complete objects in `message.tool_calls` (no argument fragmentation on most versions —
-  still write the fragment-assembler shared with adapter #1; harmless when absent).
-- Usage arrives in the final line (`prompt_eval_count`, `eval_count`) → map to
-  `Usage{InputTokens, OutputTokens}`.
-- Keepalive/model-lifecycle notes go in adapter docs, not engine code.
+- Streaming shape: `message.content` accumulates text chunks; `message.thinking`
+  maps to reasoning events; tool calls arrive as complete objects in
+  `message.tool_calls` (arguments are server-parsed JSON — invalid-JSON arguments
+  cannot occur, so scenario S4 is unreachable on real Ollama; the adapter's
+  ParseErr path stays for robustness). Usage arrives in the final line
+  (`prompt_eval_count`, `eval_count`) → `Usage{InputTokens, OutputTokens}`.
+- No auth header; `keep_alive` passes through from config.
+- Model resolution via `/api/tags` (prefers tool-capable families: qwen, llama3,
+  mistral, hermes); context window via `/api/show` `model_info.*.context_length`.
+- Selection: `provider.backend: "ollama"` in config or `OMNI_BACKEND=ollama`;
+  base URL defaults to `http://localhost:11434` when set.
 
 ## 5. Config (single shape for all providers)
 
 ```yaml
-# ~/.omni-harness/config.yaml
-provider:
-  base_url: http://localhost:8000   # vLLM; ollama default http://localhost:11434
-  api_key: ""                        # dummy ok; env OMNI_API_KEY overrides
-  model: Qwen/Qwen3-32B
-  context_window: 32768              # drives compaction budget (v0.2)
-engine:
-  max_steps: 25
-  max_tool_output_bytes: 16384
-  request_timeout_seconds: 300
+# ~/.omni-harness/config.json (JSON in v0.x — DECISIONS #9)
+{
+  "provider": {
+    "backend": "openai",              // "openai" (OpenAI dialect) | "ollama" (native)
+    "base_url": "http://localhost:8000",
+    "api_key": "",
+    "model": "Qwen/Qwen3-32B"
+  },
+  "engine": { "max_steps": 25, "max_tool_output_bytes": 16384, "context_window": 32768 },
+  "safety": { "command_deny_patterns": [] }
+}
 ```
 
-## 6. Conformance suite (v0.5, but the harness exists from v0.0)
+Env equivalents: `OMNI_BACKEND`, `OMNI_BASE_URL`, `OMNI_API_KEY`, `OMNI_MODEL`,
+`OMNI_CONTEXT_WINDOW`, `OMNI_RESERVE_OUTPUT`, `OMNI_MAX_STEPS`, `OMNI_MAX_OUTPUT`,
+`OMNI_SESSIONS`, `OMNI_COMMAND_DENY_PATTERNS`.
 
-Every adapter must pass, against both a real endpoint and a recorded-fixture fake:
+## 6. Conformance suite (v0.5, `internal/provider/conformance/`)
 
-1. plain text reply, streamed;
-2. single tool call, streamed, arguments fragmented across ≥3 chunks;
-3. parallel tool calls (≥2 in one turn);
-4. malformed arguments (invalid JSON) → surfaces as `ParseErr`;
-5. stream cut mid-tool-call → surfaces as `ParseErr` with cut-stream guidance;
-6. 429 then success → retried transparently, exactly 1 retry visible in logs.
+Every adapter must pass, on every `go test` (TestProviderConformance):
 
-Adding provider #3 (a cloud API) = implement interface + pass suite + zero engine diffs.
+1. **S1 text-only** — streamed text arrives completely; no tool calls;
+2. **S2 single tool call** — arrives intact with valid JSON args (fragmented
+   arguments for the OpenAI dialect: assembly is the adapter's job);
+3. **S3 parallel tools** — ≥2 calls in adapter order;
+4. **S4 malformed arguments** — invalid JSON → `ParseErr` set, `RawArgs` kept
+   (OpenAI-dialect only; unreachable on Ollama by construction);
+5. **S5 cut stream** — truncation → terminal error wrapping `ErrCutStream`;
+6. **S6 retry-then-success** — 503 then success → transparent retry
+   (synthetic drivers only; live endpoints cannot be forced to fail).
+
+Drivers: `fake` (reference contract), `openai-synthetic` (httptest SSE), and
+`ollama-synthetic` (httptest NDJSON). Live smoke (`TestLiveOpenAISmoke`) runs only
+with `OMNI_LIVE_BASE_URL` + `OMNI_LIVE_MODEL` set — proving a real endpoint still
+streams end-to-end through the adapter (text scope; forcing parallel tool calls
+live belongs to the v0.7 eval harness).
+
+Adding provider #3 (a cloud API) = implement the interface + add a synthetic
+driver + pass the suite, with zero engine diffs.

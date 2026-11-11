@@ -3,11 +3,13 @@ omni-harness
 
 A speed-first, local-first AI agent harness — your own "DeepSeek Harness" / "Hermes" style stack, built around local models served by Ollama or vLLM.
 
-**Status: v0.4** — safety model: permission levels, workspace confinement with
-symlink-escape checks, an absolute command deny-list, and human approval prompts
-(chat stdin, TUI y/a/n banner, or any second IPC client via `approval.respond`).
-On top of v0.3 (Go engine + JSON-RPC protocol + Rust TUI), v0.2 context management,
-and the v0.1 CLI.
+**Status: v0.5** — provider abstraction complete: OpenAI-dialect adapter (vLLM /
+LM Studio / tensorfold), **Ollama native adapter** (`provider.backend: "ollama"`),
+and a provider conformance suite (6 scripted scenarios) that runs on every test
+pass. Safety model (v0.4): permission levels, workspace confinement with
+symlink-escape checks, absolute command deny-list, human approval prompts (chat
+stdin, TUI y/a/n banner, or any second IPC client). On top of v0.3 (Go engine +
+JSON-RPC protocol + Rust TUI) and v0.2 context management.
 
 Headless runs are default-deny: `omni run "task"` refuses commands with guidance;
 `-auto-approve` bypasses *asking* (never the deny-list). Deny patterns are

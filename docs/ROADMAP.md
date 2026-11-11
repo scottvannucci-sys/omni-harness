@@ -78,11 +78,20 @@ Each milestone has a ship criterion — "done" means a human used it, not that c
   client A), and chat approvals answered at the terminal.
 
 ## v0.5 — Ollama adapter + adapter conformance suite
-- [ ] Ollama native adapter (its own `/api/chat` shape and tool format) — see spec.
-- [ ] Provider conformance suite: scripted scenarios (text-only, single tool, parallel
-      tools, malformed tool call, stream cut mid-tool-call) run against every adapter.
-- **Ship criterion:** adding a new local endpoint = implementing the interface + passing
-  the suite, with zero engine changes.
+- [x] Ollama native adapter (`/api/chat` NDJSON, thinking + tool mapping, usage
+      mapping, keepalive, `/api/tags` model resolution, `/api/show` context
+      window) behind the existing Provider interface — zero engine changes.
+- [x] Provider conformance suite (6 scripted scenarios) wired into `go test`:
+      fake reference driver, OpenAI-dialect synthetic (S1–S6 incl. retry),
+      Ollama synthetic (S1–S5; S4 unreachable — server parses arguments).
+      Guarded live smoke (`OMNI_LIVE_BASE_URL`/`OMNI_LIVE_MODEL`), passed
+      against GLM-5.3-Flash.
+- **Ship criterion (met):** adding an adapter = implementing the interface +
+  passing the suite, zero engine changes — demonstrated by Ollama landing
+  engine-untouched and the suite running on every test pass. Live-verification
+  against a real Ollama instance is pending (none reachable; fixture-verified —
+  run `OMNI_BACKEND=ollama OMNI_BASE_URL=http://<host>:11434 omni run ...` when
+  one is available).
 
 ## v0.6 — Depth
 - [ ] Sub-agents (fresh context, tool-scoped, result returned as one message).
