@@ -94,10 +94,22 @@ Each milestone has a ship criterion — "done" means a human used it, not that c
   one is available).
 
 ## v0.6 — Depth
-- [ ] Sub-agents (fresh context, tool-scoped, result returned as one message).
-- [ ] Skills: markdown instruction packs loaded on demand into context.
-- [ ] Session search + fork/resume-from-any-message.
-- [ ] Optional SQLite store behind the same interface.
+- [x] Sub-agents (`task` tool): fresh context + own saved transcript, result as one
+      message; no recursion (child registry excludes `task`); child approvals ride
+      the parent's approver; calibrator shared by pointer (vet-caught copy bug fixed).
+- [x] Skills: markdown packs (workspace `skills/` shadowing `~/.omni-harness/skills`),
+      catalog in the system prompt, `load_skill` on demand — catalog+tool registered
+      together (live lesson: catalog-without-tool caused a 56-step hunting spiral).
+- [x] Session search (`omni sessions -grep`, AND/case-insensitive over JSONL) and
+      fork-from-message (`omni run -resume <id> -fork-at <n>`, live-verified with a
+      negative proof).
+- [ ] Optional SQLite store behind the same interface — explicitly deferred; JSONL
+      search at current scale is instant.
+- **Ship criterion (met, live-verified):** the model delegated a self-contained
+  subtask to a sub-agent that created and verified a file (5 steps, result reported
+  by the parent); loaded a skill that changed its behavior (3 steps once wiring was
+  fixed); and fork semantics were proven with unguessable secrets (fork cut before
+  a turn cannot recall that turn's token; the source session still can).
 
 ## v0.7 — GUI client + maturity
 - [ ] Web GUI as a third client of the same IPC (stack chosen then; e.g. Tauri + Rust).

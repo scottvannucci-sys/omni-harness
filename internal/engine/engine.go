@@ -77,6 +77,9 @@ type Engine struct {
 // load_skill tool is registered.
 func (e *Engine) SetSkillStore(s *tools.SkillStore) { e.skillStore = s }
 
+// SkillStore returns the installed store (nil when skills are disabled).
+func (e *Engine) SkillStore() *tools.SkillStore { return e.skillStore }
+
 // Run executes one user turn to completion. Every message the model will
 // ever see is appended to the session exactly once, in order.
 func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string) error {

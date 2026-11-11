@@ -121,6 +121,8 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	eng.SetSummarizer(engine.NewRawSummarizer(c.OpenAIConfig))
 
 	// skills: workspace skills/ shadows user-level ~/.omni-harness/skills
+	// (catalog joins the prompt AND load_skill joins the registry — a catalog
+	// without its tool sends the model hunting through the filesystem)
 	if home, err := os.UserHomeDir(); err == nil {
 		eng.SetSkillStore(tools.NewSkillStore(
 			filepath.Join(workDir, "skills"),
@@ -128,6 +130,11 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 		))
 	} else {
 		eng.SetSkillStore(tools.NewSkillStore(filepath.Join(workDir, "skills")))
+	}
+	if eng.SkillStore() != nil {
+		if err := reg.Register(tools.NewLoadSkill(eng.SkillStore())); err != nil {
+			return nil, err
+		}
 	}
 
 	// sub-agents: task tool delegates to a fresh child engine (no recursion)
