@@ -22,10 +22,11 @@ type fileConfig struct {
 		Model   string `json:"model"`
 	} `json:"provider"`
 	Engine struct {
-		MaxSteps           int `json:"max_steps"`
-		MaxToolOutputBytes int `json:"max_tool_output_bytes"`
-		ContextWindow      int `json:"context_window"`
-		ReserveOutput      int `json:"reserve_output"`
+		MaxSteps           int   `json:"max_steps"`
+		MaxToolOutputBytes int   `json:"max_tool_output_bytes"`
+		ContextWindow      int   `json:"context_window"`
+		ReserveOutput      int   `json:"reserve_output"`
+		Subagents          *bool `json:"subagents"`
 	} `json:"engine"`
 	UI struct {
 		ShowReasoning bool `json:"show_reasoning"`
@@ -46,6 +47,7 @@ type cfg struct {
 	contextWindow         int // 0 = auto-discover from the endpoint
 	reserveOutput         int // tokens kept for the model's reply when compacting
 	denyPatterns          []string
+	subagents             bool // task tool enabled (v0.6); default true
 }
 
 func configFilePath() (string, error) {
@@ -77,6 +79,7 @@ func loadConfig() cfg {
 		showReasoning: false,
 		contextWindow: 0,
 		reserveOutput: 4096,
+		subagents:     true,
 	}
 
 	if path, err := configFilePathFn(); err == nil {
@@ -110,6 +113,9 @@ func loadConfig() cfg {
 					c.reserveOutput = fc.Engine.ReserveOutput
 				}
 				c.denyPatterns = append(c.denyPatterns, fc.Safety.CommandDenyPatterns...)
+				if fc.Engine.Subagents != nil {
+					c.subagents = *fc.Engine.Subagents
+				}
 				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
 					c.sessionsDir = v
 				}
@@ -167,6 +173,9 @@ func loadConfig() cfg {
 				c.denyPatterns = append(c.denyPatterns, p)
 			}
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_SUBAGENTS")); v == "0" || strings.EqualFold(v, "false") {
+		c.subagents = false
 	}
 	return c
 }

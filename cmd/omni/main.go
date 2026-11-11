@@ -68,6 +68,8 @@ Usage:
   omni serve --socket <p>  ... or on a Unix-domain socket for TUI/GUI clients
   omni ipc-client          Scriptable protocol client (debug/verification)
   omni sessions            List saved sessions
+  omni sessions -grep ...  ... only those whose transcript matches all terms
+  omni run -resume <id> -fork-at <n>   Branch from message n into a new session
   omni models              List models served at the endpoint
 
 Configuration (first match wins: env > ~/.omni-harness/config.json > defaults):
@@ -117,6 +119,27 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	}
 	eng.SetContextWindow(discoverContextWindow(c), c.reserveOutput)
 	eng.SetSummarizer(engine.NewRawSummarizer(c.OpenAIConfig))
+
+	// skills: workspace skills/ shadows user-level ~/.omni-harness/skills
+	if home, err := os.UserHomeDir(); err == nil {
+		eng.SetSkillStore(tools.NewSkillStore(
+			filepath.Join(workDir, "skills"),
+			filepath.Join(home, ".omni-harness", "skills"),
+		))
+	} else {
+		eng.SetSkillStore(tools.NewSkillStore(filepath.Join(workDir, "skills")))
+	}
+
+	// sub-agents: task tool delegates to a fresh child engine (no recursion)
+	if c.subagents {
+		eng.SetSubagentConfig(engine.SubagentConfig{
+			MaxDepth:   1,
+			SessionDir: c.sessionsDir,
+		})
+		if err := reg.Register(tools.NewTaskTool(eng, 15)); err != nil {
+			return nil, err
+		}
+	}
 	return eng, nil
 }
 
@@ -280,6 +303,7 @@ func runCmd(args []string) error {
 	steps := fs.Int("steps", c.maxSteps, "step budget for this turn")
 	verbose := fs.Bool("v", c.showReasoning, "print reasoning and tool results live")
 	resume := fs.String("resume", "", "resume a saved session by id")
+	forkAt := fs.Int("fork-at", -1, "with -resume: fork from message N (0-based) of that session into a new session, then continue there")
 	auto := fs.Bool("auto-approve", false, "run approval-required tools without asking (deny-list still applies)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -321,6 +345,16 @@ func runCmd(args []string) error {
 	}
 	defer sess.Close()
 
+	if *forkAt >= 0 && *resume != "" {
+		forked, ferr := session.ForkFrom(sess, c.sessionsDir, *forkAt)
+		if ferr != nil {
+			return fmt.Errorf("fork failed: %v", ferr)
+		}
+		sess.Close()
+		sess = forked
+		fmt.Printf("▸ forked from %s at message %d into %s\n", *resume, *forkAt, sess.ID)
+	}
+
 	eng, err := newEngineFor(c, workDir, *steps)
 	if err != nil {
 		return err
@@ -356,15 +390,27 @@ func runCmd(args []string) error {
 func sessionsCmd(args []string) error {
 	c := loadConfig()
 	fs := flag.NewFlagSet("sessions", flag.ExitOnError)
+	grep := fs.String("grep", "", "only sessions whose transcript contains all terms (case-insensitive)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	infos, err := session.List(c.sessionsDir)
+	var infos []session.Info
+	var err error
+	if *grep != "" {
+		terms := strings.Fields(*grep)
+		infos, err = session.Search(c.sessionsDir, terms)
+	} else {
+		infos, err = session.List(c.sessionsDir)
+	}
 	if err != nil {
 		return err
 	}
 	if len(infos) == 0 {
-		fmt.Println("no sessions yet — run `omni run \"...\"` or `omni chat`")
+		if *grep != "" {
+			fmt.Println("no sessions match:", *grep)
+		} else {
+			fmt.Println("no sessions yet — run `omni run \"...\"` or `omni chat`")
+		}
 		return nil
 	}
 	for _, in := range infos {

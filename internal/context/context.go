@@ -11,9 +11,10 @@ import (
 	"omni-harness/internal/provider"
 )
 
-// SystemPrompt returns the v0.0 system prompt. It is prompt material: every
-// line teaches behavior, not policy bureaucracy.
-func SystemPrompt(workDir string, toolNames []string) string {
+// SystemPrompt returns the v0.6 system prompt. It is prompt material: every
+// line teaches behavior, not policy bureaucracy. skillCatalog carries the
+// skill names+descriptions (cheap); full skill text loads only on demand.
+func SystemPrompt(workDir string, toolNames []string, skillCatalog []string) string {
 	var b strings.Builder
 	b.WriteString("You are omni, a focused coding agent working directly on the user's machine.\n")
 	fmt.Fprintf(&b, "Working directory: %s\n", workDir)
@@ -28,6 +29,12 @@ Rules of engagement:
 - Relative paths resolve against the working directory above.`)
 	if len(toolNames) > 0 {
 		fmt.Fprintf(&b, "\nAvailable tools: %s.", strings.Join(toolNames, ", "))
+	}
+	if len(skillCatalog) > 0 {
+		b.WriteString("\n\nSkills (load with load_skill before doing a task it covers):")
+		for _, line := range skillCatalog {
+			fmt.Fprintf(&b, "\n- %s", line)
+		}
 	}
 	return b.String()
 }

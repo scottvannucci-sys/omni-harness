@@ -61,24 +61,39 @@ type Engine struct {
 	windowTokens  int // 0 disables auto-compaction
 	reserveOutput int
 	summarizer    Summarizer
-	cal           calibrator
+	cal           *calibrator // shared across parent+child engines (atomic inside: never copy)
 
 	// safety (v0.4); see approval.go — nil approver means headless
 	// default-deny for approval-required tools
 	approver Approver
 	grants   map[string]bool
+
+	// depth (v0.6); see subagent.go
+	subagentCfg *SubagentConfig
+	skillStore  *tools.SkillStore
 }
+
+// SetSkillStore enables skills: the catalog joins the system prompt and a
+// load_skill tool is registered.
+func (e *Engine) SetSkillStore(s *tools.SkillStore) { e.skillStore = s }
 
 // Run executes one user turn to completion. Every message the model will
 // ever see is appended to the session exactly once, in order.
 func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string) error {
 	e.Cfg.defaults()
+	if e.cal == nil {
+		e.cal = &calibrator{}
+	}
 	if err := sess.Append(provider.Message{Role: provider.RoleUser, Content: userText}); err != nil {
 		return fmt.Errorf("session write failed: %v", err)
 	}
 
 	toolNames := e.Tools.Definitions()
-	system := hcontext.SystemPrompt(e.Tools.Env().WorkDir, names(toolNames))
+	var catalog []string
+	if e.skillStore != nil {
+		catalog = e.skillStore.CatalogLines()
+	}
+	system := hcontext.SystemPrompt(e.Tools.Env().WorkDir, names(toolNames), catalog)
 
 	for step := 0; step < e.Cfg.MaxSteps; step++ {
 		kept, cerr := e.compactHistory(ctx, sess, system, toolNames)

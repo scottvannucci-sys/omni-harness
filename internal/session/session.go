@@ -44,6 +44,12 @@ func NewID() string {
 	return now.Format("20060102-150405") + "-" + fmt.Sprintf("%04x", now.UnixNano()&0xffff)
 }
 
+// NewMemory returns a session that exists only in RAM — for sub-agents
+// whose transcript has no standalone value. Close is a no-op.
+func NewMemory() *Session {
+	return &Session{ID: "memory-" + NewID()}
+}
+
 // Create opens a new session file under dir and writes the header line.
 func Create(dir string) (*Session, error) {
 	id := NewID()
@@ -117,6 +123,9 @@ func (s *Session) record(m *provider.Message) {
 }
 
 func (s *Session) writeLine(v any) error {
+	if s.file == nil {
+		return nil // memory session: nothing to persist
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -125,8 +134,13 @@ func (s *Session) writeLine(v any) error {
 	return s.file.Sync()
 }
 
-// Close flushes and closes the file.
-func (s *Session) Close() error { return s.file.Close() }
+// Close flushes and closes the file (no-op for memory sessions).
+func (s *Session) Close() error {
+	if s.file == nil {
+		return nil
+	}
+	return s.file.Close()
+}
 
 // Info describes a saved session for listing purposes.
 type Info struct {
@@ -135,6 +149,59 @@ type Info struct {
 	FirstTask string    `json:"firstTask"`
 	Modified  time.Time `json:"modified"`
 	SizeBytes int64     `json:"sizeBytes"`
+}
+
+// Search returns sessions whose transcript contains all terms
+// (case-insensitive), newest first. Exhaustive but fine at JSONL scale;
+// SQLite stays deferred (ROADMAP v0.6).
+func Search(dir string, terms []string) ([]Info, error) {
+	infos, err := List(dir)
+	if err != nil || len(terms) == 0 {
+		return infos, err
+	}
+	lower := make([]string, len(terms))
+	for i, t := range terms {
+		lower[i] = strings.ToLower(t)
+	}
+	var hits []Info
+	for _, in := range infos {
+		data, err := os.ReadFile(in.Path)
+		if err != nil {
+			continue
+		}
+		blob := strings.ToLower(string(data))
+		all := true
+		for _, t := range lower {
+			if !strings.Contains(blob, t) {
+				all = false
+				break
+			}
+		}
+		if all {
+			hits = append(hits, in)
+		}
+	}
+	return hits, nil
+}
+
+// ForkFrom copies messages 0..n (inclusive, 0-based) of src into a new
+// session in dir — a branch point for resuming "what if" paths. n < 0
+// forks the whole session. Returns the new session (open).
+func ForkFrom(src *Session, dir string, n int) (*Session, error) {
+	dst, err := Create(dir)
+	if err != nil {
+		return nil, err
+	}
+	if n < 0 || n >= len(src.Messages) {
+		n = len(src.Messages) - 1
+	}
+	for i := 0; i <= n; i++ {
+		if err := dst.Append(src.Messages[i]); err != nil {
+			dst.Close()
+			return nil, err
+		}
+	}
+	return dst, nil
 }
 
 // List summarizes the sessions in dir, newest first. FirstTask is the first
