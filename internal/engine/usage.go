@@ -76,6 +76,6 @@ func (e *Engine) contextEstimate(system string, toolDefs []provider.ToolDef, msg
 	for _, d := range toolDefs {
 		fixed += hcontext.MessageTokens(provider.Message{Role: provider.RoleUser, Content: d.Name + " " + d.Description + " " + string(d.Parameters)})
 	}
-	ratio := e.cal.ratio()
-	return e.cal.estimate(ratio, hcontext.MessagesTokens(msgs)+fixed)
+	ratio := e.calibration().ratio()
+	return e.calibration().estimate(ratio, hcontext.MessagesTokens(msgs)+fixed)
 }

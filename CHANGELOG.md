@@ -5,6 +5,12 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Async pre-compaction** — when the context estimate crosses ~80% of the
+  keep budget, a background summarization of the evictable prefix starts
+  (never blocking the turn); the next real eviction uses the cached summary
+  instantly — no 10-20s mid-turn summarizer stall. Snapshot semantics with a
+  staleness guard (changed history discards the cache and rebuilds);
+  `Listener.PreCompacted` / CLI dim line report readiness.
 - **Tier-2 QoL round** — `omni sessions -view <id>` (pretty transcripts: roles,
   tool calls with timing, denial markers, auto-compaction summaries, token
   totals; `-tail N` for the last N messages) and an in/out token column in

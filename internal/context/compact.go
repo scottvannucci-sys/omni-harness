@@ -30,6 +30,50 @@ const (
 	SummarySuffix = "[/earlier conversation]"
 )
 
+// CompactWithSummary is Compact with a precomputed summary (from async
+// pre-compaction): evicts at the same boundaries and uses `summary`
+// verbatim — no summarizer call, no stall. Falls back to the naive summary
+// if the boundary math finds nothing evictable (returns msgs unchanged).
+func CompactWithSummary(
+	ctx stdctx.Context,
+	msgs []provider.Message,
+	keepRecentTokens int,
+	est func(provider.Message) int,
+	summary string,
+) ([]provider.Message, error) {
+	if len(msgs) == 0 || keepRecentTokens <= 0 {
+		return msgs, nil
+	}
+	tok := make([]int, len(msgs))
+	total := 0
+	for i, m := range msgs {
+		tok[i] = est(m)
+		total += tok[i]
+	}
+	if total <= keepRecentTokens {
+		return msgs, nil
+	}
+	suffix := make([]int, len(msgs)+1)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		suffix[i] = suffix[i+1] + tok[i]
+	}
+	start := pickBoundary(msgs, suffix, keepRecentTokens, isUserTurn)
+	if start <= 0 {
+		start = pickBoundary(msgs, suffix, keepRecentTokens, isStepBoundary)
+	}
+	if start <= 0 {
+		return msgs, nil
+	}
+	text := strings.TrimSpace(summary)
+	if text == "" {
+		text = naiveSummary(msgs[:start])
+	}
+	out := make([]provider.Message, 0, len(msgs)-start+1)
+	out = append(out, summaryMessage(text))
+	out = append(out, msgs[start:]...)
+	return out, nil
+}
+
 // Compact returns the compacted history. est reports per-message tokens
 // (calibrated by the engine). When nothing needs eviction, msgs returns
 // unchanged. The returned error is non-nil only on context cancellation —

@@ -149,6 +149,12 @@ func (l serveListener) JobOutput(jobID, chunk string) {
 	l.h.emitTurn(ipc.NotifyJobOutput, map[string]any{"jobId": jobID, "chunk": c, "truncated": capped})
 }
 
+// PreCompacted broadcasts that a background summary is cached for the next
+// eviction (GUI/TUI can show "compaction ready").
+func (l serveListener) PreCompacted(n int) {
+	l.h.emitTurn(ipc.NotifyCompacted, map[string]any{"evicted": n, "kept": -1, "precompacted": true})
+}
+
 // ApprovalRequested is a no-op here: the notification is emitted by the
 // serveHandler approver with full request details.
 func (l serveListener) ApprovalRequested(tool, args string) {}

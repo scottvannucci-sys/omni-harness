@@ -133,6 +133,15 @@ func (e *Engine) SetContextWindow(windowTokens, reserveOutput int) {
 // fallback only.
 func (e *Engine) SetSummarizer(s Summarizer) { e.summarizer = s }
 
+// calibration returns the shared calibrator, lazily initializing it so
+// entry points other than Run (tests, pre-compaction) are nil-safe.
+func (e *Engine) calibration() *calibrator {
+	if e.cal == nil {
+		e.cal = &calibrator{}
+	}
+	return e.cal
+}
+
 // compactHistory returns the message list for the next model call, compacting
 // when the calibrated estimate exceeds the window budget. New summary
 // messages are appended to the session transcript as first-class records.
@@ -146,14 +155,28 @@ func (e *Engine) compactHistory(ctx stdctx.Context, sess *session.Session, syste
 	if budget <= 0 {
 		budget = e.windowTokens / 2
 	}
-	ratio := e.cal.ratio()
+	ratio := e.calibration().ratio()
 	fixed := hcontext.MessageTokens(provider.Message{Role: provider.RoleSystem, Content: system})
 	for _, d := range toolDefs {
 		fixed += hcontext.MessageTokens(provider.Message{Role: provider.RoleUser, Content: d.Name + " " + d.Description + " " + string(d.Parameters)})
 	}
-	total := e.cal.estimate(ratio, hcontext.MessagesTokens(sess.Messages)+fixed)
+	total := e.calibration().estimate(ratio, hcontext.MessagesTokens(sess.Messages)+fixed)
 	if total <= budget {
+		// under budget: still arm pre-compaction if we're approaching it
+		e.maybePreCompact(ctx, sess, budget)
 		return sess.Messages, nil
+	}
+
+	// over budget: use the pre-computed summary if one is fresh (v1.1 arc 2)
+	if cached, ok := e.takeCached(sess); ok {
+		kept, cerr := hcontext.CompactWithSummary(ctx, sess.Messages, budget, e.messageEstimator, cached)
+		if cerr == nil && len(kept) < len(sess.Messages) {
+			evicted := len(sess.Messages) - len(kept)
+			if e.L != nil {
+				e.L.Compacted(evicted, len(kept))
+			}
+			return kept, nil
+		}
 	}
 
 	materializer := func(i int) (string, error) {
@@ -199,5 +222,5 @@ func carriedOverSummary(old, new provider.Message) bool {
 }
 
 func (e *Engine) messageEstimator(m provider.Message) int {
-	return e.cal.estimate(e.cal.ratio(), hcontext.MessageTokens(m))
+	return e.calibration().estimate(e.calibration().ratio(), hcontext.MessageTokens(m))
 }

@@ -78,6 +78,11 @@ func (l *cliListener) JobOutput(jobID, chunk string) {
 	}
 }
 
+// PreCompacted notes that a background summary is ready for the next eviction.
+func (l *cliListener) PreCompacted(n int) {
+	fmt.Fprintf(l.w, "%s▸ pre-compaction ready: %d messages summarized in the background%s\n", ansiDim, n, ansiReset)
+}
+
 // Usage prints a dim telemetry line per step in verbose mode; the final
 // summaries read eng.LastUsage() regardless.
 func (l *cliListener) Usage(info engine.UsageInfo) {

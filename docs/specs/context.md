@@ -65,6 +65,27 @@ defaults to 4096. If `keepBudget` ≤ 0 it falls back to window/2.
 - Context cancellation during summarization → proceed un-compacted, never
   half-compacted.
 
+## 4b. Async pre-compaction (v1.1)
+
+The synchronous summarizer costs one model round-trip exactly when the user
+is waiting. Pre-compaction moves that cost off the critical path:
+
+- **Trigger**: after any under-budget check, if the calibrated estimate is
+  ≥ 80% of the keep budget, a background summarization starts over a
+  *snapshot* of the history minus its trailing incomplete turn.
+- **Apply**: the next `compactHistory` that actually needs to evict consumes
+  the cached summary through `CompactWithSummary` — same boundary rules as
+  the synchronous path, no summarizer call, no stall.
+- **Staleness guard**: the cache carries the snapshotted message count and
+  total content length; if either no longer matches the live prefix, the
+  cache is discarded and the synchronous path runs (correctness over speed).
+- One background summarization at a time; a failed one is silent (the sync
+  path covers it); `Listener.PreCompacted(n)` reports readiness.
+
+Known bounds: the staleness check is content-length based (byte-cheap;
+a same-length edit would slip through, which is not a realistic flow); the
+trigger fraction (80%) is a constant, not config — tune on evidence.
+
 ## 5. Transcript representation
 
 The summary is appended to the session JSONL as a first-class message:

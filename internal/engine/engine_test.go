@@ -25,6 +25,7 @@ func (nilListener) ApprovalRequested(tool, args string)         {}
 func (nilListener) Usage(info UsageInfo)                        {}
 func (nilListener) Preview(path, diff string)                   {}
 func (nilListener) JobOutput(jobID, chunk string)               {}
+func (nilListener) PreCompacted(n int)                          {}
 
 func newToolRegistry(t *testing.T) *tools.Registry {
 	t.Helper()

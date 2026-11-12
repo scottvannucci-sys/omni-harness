@@ -68,6 +68,9 @@ type Listener interface {
 	Preview(path, diff string)
 	// JobOutput streams new output from a background job.
 	JobOutput(jobID, chunk string)
+	// PreCompacted reports that a background summary finished and is cached
+	// for the next eviction (n = messages it covers).
+	PreCompacted(n int)
 }
 
 // Engine runs turns against a provider with a tool registry.
@@ -95,6 +98,9 @@ type Engine struct {
 	// telemetry (v1.0); see usage.go
 	usage usageState
 
+	// async pre-compaction (v1.1); see precompact.go
+	pc preCompactState
+
 	// always-on instructions (omni.md / user instructions.md, v1.1)
 	instructions string
 }
@@ -114,9 +120,7 @@ func (e *Engine) SkillStore() *tools.SkillStore { return e.skillStore }
 // ever see is appended to the session exactly once, in order.
 func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string) error {
 	e.Cfg.defaults()
-	if e.cal == nil {
-		e.cal = &calibrator{}
-	}
+
 	if err := sess.Append(provider.Message{Role: provider.RoleUser, Content: userText}); err != nil {
 		return fmt.Errorf("session write failed: %v", err)
 	}
@@ -220,7 +224,7 @@ func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event, sent 
 			if ev.Usage != nil {
 				msg.Meta.InputTokens = ev.Usage.InputTokens
 				msg.Meta.OutputTokens = ev.Usage.OutputTokens
-				e.cal.report(ev.Usage.InputTokens, hcontext.MessagesTokens(sent))
+				e.calibration().report(ev.Usage.InputTokens, hcontext.MessagesTokens(sent))
 			}
 			msg.Meta.Reasoning = reasoning
 			return msg, nil
