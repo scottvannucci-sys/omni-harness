@@ -332,6 +332,10 @@ func (h *serveHandler) emitTurn(method string, params any) {
 	}
 }
 
+// Broadcast exposes emitTurn to the ipc package (optional capability used
+// for submit-rejection turn.complete notifications).
+func (h *serveHandler) Broadcast(method string, params any) { h.emitTurn(method, params) }
+
 func (h *serveHandler) snapshotLocked(s *session.Session) ipc.Snapshot {
 	msgs := make([]ipc.SnapshotMessage, 0, len(s.Messages))
 	for _, m := range s.Messages {

@@ -112,12 +112,23 @@ Each milestone has a ship criterion — "done" means a human used it, not that c
   a turn cannot recall that turn's token; the source session still can).
 
 ## v0.7 — GUI client + maturity
-- [ ] Web GUI as a third client of the same IPC (stack chosen then; e.g. Tauri + Rust).
-- [ ] Background jobs (long-running commands with polling instead of blocking).
-- [ ] Eval harness: replay stored transcripts against new prompts/adapters; score with
-      scripted assertions (file changed correctly, command succeeded, within N steps).
-- **v1.0 ship criterion:** someone who is not you completes a real task on their machine
-  using only the README.
+- [x] Web GUI as a third client of the same protocol: `omni serve --http` —
+      POST /rpc + SSE /events + an embedded single-file vanilla-JS client
+      (streaming transcript, tool events, approval banner, zero dependencies,
+      no build step). Live-verified: initialize → session.new → submit →
+      SSE approval.request → approval.respond → command executed →
+      turn.complete, all over HTTP.
+- [x] Background jobs: `run_command(background:true)` starts detached
+      (workspace `.omni/jobs/<id>.log`), `job_output` polls, `job_kill`
+      stops; jobs survive turn interrupts. Live-verified via eval.
+- [x] Eval harness: scenario JSON (task + setup + scripted checks:
+      file_exists/file_contains/session_contains/tool_used/steps_within),
+      `omni eval` runner with per-check output; four example scenarios all
+      passing live against GLM-5.3-Flash. Replay under any adapter/model.
+- [ ] Eval-grid orchestration / parallel scoring — future.
+- **v1.0 ship criterion (for the human):** someone who is not the author
+  completes a real task on their machine using only the README. The harness
+  side is ready; this check belongs to you, Scott.
 
 ## Explicit non-goals (v1.0)
 - Multi-agent teams with shared task boards (design for it, don't build it).

@@ -279,8 +279,16 @@ func (s *Server) dispatch(req *Request) {
 		respond(TurnSubmitResult{Accepted: true}, nil) // accepted; completion arrives via turn.complete
 		go func() {
 			if rpcErr := s.h.SubmitTurn(p); rpcErr != nil {
-				// submit was rejected: report as an immediate failed turn
-				s.Emit(NotifyTurnComplete, TurnOutcome{Reason: "error", Error: rpcErr.Message})
+				// submit was rejected: report as an immediate failed turn.
+				// Broadcast when the handler can (all attached clients —
+				// SSE connections in HTTP mode); else fall back to this
+				// connection only (line transports).
+				outcome := TurnOutcome{Reason: "error", Error: rpcErr.Message}
+				if bc, ok := s.h.(interface{ Broadcast(string, any) }); ok {
+					bc.Broadcast(NotifyTurnComplete, outcome)
+					return
+				}
+				s.Emit(NotifyTurnComplete, outcome)
 			}
 		}()
 	case MethodTurnInterrupt:

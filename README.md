@@ -3,12 +3,23 @@ omni-harness
 
 A speed-first, local-first AI agent harness — your own "DeepSeek Harness" / "Hermes" style stack, built around local models served by Ollama or vLLM.
 
-**Status: v0.6** — depth: sub-agents (`task` tool: fresh context, no recursion,
-shared approvals), skills (markdown packs in `skills/`, catalog in the prompt,
-`load_skill` on demand), session search (`omni sessions -grep`) and fork-from-message
-(`omni run -resume <id> -fork-at <n>`). Provider abstraction complete (v0.5):
-OpenAI-dialect + Ollama native adapters behind a conformance suite. Safety model
-(v0.4), Go engine + JSON-RPC protocol + Rust TUI (v0.3), context management (v0.2).
+**Status: v0.7 — the full roadmap (v0.0→v0.7) is implemented.** Web GUI
+(`omni serve --http`, embedded vanilla-JS client over POST /rpc + SSE /events),
+background jobs (`run_command` with `background:true` + `job_output`/`job_kill`),
+and an eval harness (`omni eval`, scenarios in `evals/*.json`). Below it: depth
+(v0.6: sub-agents, skills, search, fork), provider abstraction with a conformance
+suite (v0.5), the safety model (v0.4), the Go engine + JSON-RPC protocol + Rust
+TUI split (v0.3), context management (v0.2), and the streaming CLI (v0.1).
+
+## Using the web GUI (v0.7)
+
+```powershell
+go run ./cmd/omni serve --http 127.0.0.1:8460
+# open http://127.0.0.1:8460/ — type a task; approvals appear as a red banner
+
+# regression gate for harness changes (four example scenarios)
+go run ./cmd/omni eval
+```
 
 Headless runs are default-deny: `omni run "task"` refuses commands with guidance;
 `-auto-approve` bypasses *asking* (never the deny-list). Deny patterns are

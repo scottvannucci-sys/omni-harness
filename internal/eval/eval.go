@@ -56,6 +56,10 @@ type Scenario struct {
 type Opts struct {
 	Provider provider.Provider
 	MaxSteps int
+	// WorkRoot is the directory under which scenario workspaces are created
+	// ("" = os.TempDir). Restricted environments can point it at a writable
+	// location.
+	WorkRoot string
 	// KeepWorkDir leaves the workspace on disk for debugging and reports
 	// its path in the Result (default: removed after the run).
 	KeepWorkDir bool
@@ -113,7 +117,7 @@ func Run(ctx stdctx.Context, sc Scenario, opts Opts) Result {
 	res := Result{Name: sc.Name}
 	start := time.Now()
 
-	workDir, err := os.MkdirTemp("", "omni-eval-*")
+	workDir, err := mkWorkspace(opts.WorkRoot)
 	if err != nil {
 		res.Error = fmt.Sprintf("workspace: %v", err)
 		return res
@@ -247,4 +251,18 @@ func orDefault(v, def int) int {
 		return v
 	}
 	return def
+}
+
+// mkWorkspace creates the scenario workspace, falling back from the
+// configured/temp root to ./.omni/tmp when the system temp is not writable
+// (restricted sandboxes).
+func mkWorkspace(root string) (string, error) {
+	if root != "" {
+		return os.MkdirTemp(root, "omni-eval-*")
+	}
+	dir, err := os.MkdirTemp("", "omni-eval-*")
+	if err == nil {
+		return dir, nil
+	}
+	return os.MkdirTemp(filepath.Join(".omni", "tmp"), "omni-eval-*")
 }

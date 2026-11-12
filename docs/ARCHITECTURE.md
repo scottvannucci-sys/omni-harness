@@ -40,10 +40,17 @@ is core/UI, because UI churn (re-layouts, experiments) must not risk agent state
 
 ## 3. IPC protocol (the contract that enables the language split)
 
-JSON-RPC 2.0, newline-delimited frames, versioned by an `initialize` handshake.
-Transports: stdio (spawned clients), Unix domain socket (POSIX), loopback TCP
-`127.0.0.1:8421` (Windows-viable; chosen over named pipes for stdlib-only
-implementation on both sides — DECISIONS #11).
+JSON-RPC 2.0, newline-delimited frames over stream transports, versioned by an
+`initialize` handshake. Transports (all serving the same Handler):
+
+- **stdio** — spawned clients (`omni ipc-client` default);
+- **Unix domain socket** (`--socket`) — POSIX;
+- **loopback TCP** (`--tcp`, default port 8421) — Windows-viable, stdlib-only
+  on both sides (DECISIONS #11);
+- **HTTP + SSE** (`--http`) — `POST /rpc` (request→response; submit-rejections
+  broadcast to subscribers) + `GET /events` (one attached emitter per
+  connection) + `GET /` (embedded vanilla-JS GUI, no build step). This is the
+  web GUI's transport and the third way to speak the protocol (DECISIONS #15).
 
 Methods (C→S): `initialize{protocol,client}` · `session.list` · `session.new` ·
 `session.resume{sessionId}` (reconnects a live turn's stream to the caller) ·

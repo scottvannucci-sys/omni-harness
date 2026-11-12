@@ -19,6 +19,7 @@ func evalCmd(args []string) error {
 	dir := fs.String("dir", "evals", "directory containing scenario *.json files")
 	only := fs.String("only", "", "run only the scenario with this name")
 	keep := fs.Bool("keep", false, "keep eval workspaces for debugging (paths printed)")
+	workRoot := fs.String("workroot", "", "root directory for scenario workspaces (default: system temp, falling back to .omni/tmp)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -43,6 +44,7 @@ func evalCmd(args []string) error {
 		res := eval.Run(stdctx.Background(), sc, eval.Opts{
 			Provider:    newProvider(c),
 			MaxSteps:    c.maxSteps,
+			WorkRoot:    *workRoot,
 			KeepWorkDir: *keep,
 		})
 		for _, cr := range res.Checks {
