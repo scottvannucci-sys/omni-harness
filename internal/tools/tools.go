@@ -81,7 +81,7 @@ func (r *Registry) Env() *Env { return r.env }
 func (r *Registry) RegisterBuiltins() error {
 	for _, t := range []Tool{
 		NewReadFile(r.env), NewWriteFile(r.env), NewEditFile(r.env),
-		NewGrep(r.env), NewGlob(r.env),
+		NewGrep(r.env), NewGlob(r.env), NewWebFetch(),
 		NewRunCommand(r.env), NewJobOutput(r.env.Jobs), NewJobKill(r.env.Jobs),
 	} {
 		if err := r.Register(t); err != nil {

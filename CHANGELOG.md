@@ -5,6 +5,15 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **`web_fetch` tool** (read-only, no approval) — HTTP GET of text/JSON pages,
+  size-capped; the model no longer needs curl (and an approval) for web lookups.
+- **Built-in read-only command allow-list** (default on) — `dir`/`ls`,
+  `type`/`cat`/`Get-Content`, `grep`/`rg`/`Select-String`/`findstr`, `git
+  status/diff/log/show/branch/remote/tag`, `whoami`/`hostname`, `--version`
+  checks run headless without prompting. Guarded: commands containing pipes,
+  redirects, or chains (`dir > x`, `cat a | Set-Content b`, `a; del b`) never
+  match. Disable with `safety.default_allow_readonly: false` (env
+  `OMNI_DEFAULT_ALLOW_READONLY=0`).
 - **Diff previews for file changes** — before `write_file`/`edit_file` runs, every
   surface shows a unified diff of what will change (CLI dim block, TUI `◇ diff`,
   GUI `◇ diff` block). With `safety.review_edits: true` (env
@@ -25,7 +34,7 @@ All notable changes to omni-harness. Dates are 2026.
   capped output. Both skip VCS/build/dependency directories.
 
 ### Changed
-- Builtin toolset is now read/write/edit/grep/glob/run_command/job_output/job_kill;
+- Builtin toolset is now read/write/edit/grep/glob/web_fetch/run_command/job_output/job_kill;
   the system prompt and every surface pick up the new tools automatically.
 - `Listener` gained `Preview` and `JobOutput` (protocol additions are additive:
   `tool.event{phase:"preview"}`, `job.output`).

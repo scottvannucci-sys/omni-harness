@@ -29,6 +29,9 @@ type Config struct {
 	// ReviewEdits routes write_file/edit_file through the approval flow with
 	// a diff preview (safety.review_edits, v1.1). Default: preview-only.
 	ReviewEdits bool
+	// DefaultAllowReadonly pre-approves the curated read-only command list
+	// (safety.default_allow_readonly, v1.1). Default: true.
+	DefaultAllowReadonly bool
 }
 
 func (c *Config) defaults() {

@@ -132,7 +132,7 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	eng := &engine.Engine{
 		Provider: newProvider(c),
 		Tools:    reg,
-		Cfg:      engine.Config{MaxSteps: maxSteps, MaxToolOutputBytes: c.maxOutput, ReviewEdits: c.reviewEdits},
+		Cfg:      engine.Config{MaxSteps: maxSteps, MaxToolOutputBytes: c.maxOutput, ReviewEdits: c.reviewEdits, DefaultAllowReadonly: c.defaultAllowReadonly},
 	}
 	// stream background-job output to the active surface's listener
 	reg.Env().SetJobNotifier(func(jobID, chunk string) {

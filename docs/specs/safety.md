@@ -35,10 +35,24 @@ fail closed to approval-required.
 - **Allow-list (v1.1)**: `safety.command_allow_patterns` /
   `OMNI_COMMAND_ALLOW_PATTERNS` pre-approve command shapes (e.g. `go test.*`,
   `git (status|diff|log)`). Allowed commands skip the approval prompt in every
-  mode — including headless default-deny. The gate order is
-  **deny-list → allow-list → session grants → approver → headless default-deny**:
-  deny is absolute and can never be overridden by an allow entry. Allow
-  patterns are also case-insensitive regex fragments; prefer specific shapes
+  mode — including headless default-deny.
+- **Built-in read-only list (v1.1, default on)**: a curated set of look-only
+  shapes is pre-approved automatically — `dir`/`ls`/`Get-ChildItem`,
+  `type`/`cat`/`Get-Content`, `grep`/`rg`/`Select-String`/`findstr`/`head`/`tail`,
+  `git status/diff/log/show/branch/remote/tag`, `where`/`which`/`Get-Command`,
+  `whoami`/`hostname`, and `--version` checks. Two hard guards:
+  1. commands containing pipes, redirects, or chain operators (`|`, `>`, `&`,
+     `;`, backtick, newlines) NEVER match — `dir > file` starts with "dir"
+     but writes;
+  2. network commands (`curl`, `Invoke-WebRequest`) are deliberately absent —
+     web *reads* belong to the read-only `web_fetch` tool, and network
+     commands that can POST are not read-only in any enforceable sense.
+  Disable with `safety.default_allow_readonly: false` (env
+  `OMNI_DEFAULT_ALLOW_READONLY=0`).
+- The gate order is
+  **deny-list → allow-list → built-in read-only → session grants → approver →
+  headless default-deny**: deny is absolute and can never be overridden. Allow
+  patterns are case-insensitive regex fragments; prefer specific shapes
   (`go test`, `git status`) over broad roots (`go` would allow `go run …`).
 - The deny-list runs **before** grants, allows and any approver —
   `--auto-approve` cannot bypass it. Denials are guidance tool results

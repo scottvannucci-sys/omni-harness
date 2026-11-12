@@ -35,6 +35,7 @@ type fileConfig struct {
 		CommandDenyPatterns  []string `json:"command_deny_patterns"`
 		CommandAllowPatterns []string `json:"command_allow_patterns"`
 		ReviewEdits          bool     `json:"review_edits"`
+		DefaultAllowReadonly *bool    `json:"default_allow_readonly"`
 	} `json:"safety"`
 	SessionsDir string `json:"sessions_dir"`
 }
@@ -51,6 +52,7 @@ type cfg struct {
 	denyPatterns          []string
 	allowPatterns         []string
 	reviewEdits           bool // write/edit go through approval with a diff
+	defaultAllowReadonly  bool // curated read-only commands pre-approved (default true)
 	subagents             bool // task tool enabled (v0.6); default true
 }
 
@@ -77,13 +79,14 @@ func loadConfig() cfg {
 			APIKey:  "",
 			Model:   "",
 		},
-		maxSteps:      25,
-		maxOutput:     16 << 10,
-		sessionsDir:   ".omni/sessions",
-		showReasoning: false,
-		contextWindow: 0,
-		reserveOutput: 4096,
-		subagents:     true,
+		maxSteps:             25,
+		maxOutput:            16 << 10,
+		sessionsDir:          ".omni/sessions",
+		showReasoning:        false,
+		contextWindow:        0,
+		reserveOutput:        4096,
+		subagents:            true,
+		defaultAllowReadonly: true,
 	}
 
 	if path, err := configFilePathFn(); err == nil {
@@ -119,6 +122,9 @@ func loadConfig() cfg {
 				c.denyPatterns = append(c.denyPatterns, fc.Safety.CommandDenyPatterns...)
 				c.allowPatterns = append(c.allowPatterns, fc.Safety.CommandAllowPatterns...)
 				c.reviewEdits = fc.Safety.ReviewEdits
+				if fc.Safety.DefaultAllowReadonly != nil {
+					c.defaultAllowReadonly = *fc.Safety.DefaultAllowReadonly
+				}
 				if fc.Engine.Subagents != nil {
 					c.subagents = *fc.Engine.Subagents
 				}
@@ -189,6 +195,9 @@ func loadConfig() cfg {
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_REVIEW_EDITS")); v == "1" || strings.EqualFold(v, "true") {
 		c.reviewEdits = true
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_DEFAULT_ALLOW_READONLY")); v == "0" || strings.EqualFold(v, "false") {
+		c.defaultAllowReadonly = false
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_SUBAGENTS")); v == "0" || strings.EqualFold(v, "false") {
 		c.subagents = false

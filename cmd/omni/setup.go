@@ -103,6 +103,11 @@ func doctorCmd(args []string) error {
 		}
 		check("allow patterns", detail, true, "")
 	}
+	if c.defaultAllowReadonly {
+		check("readonly commands", "pre-approved (dir/ls, type/cat, grep, git status/diff/log, ...)", true, "disable with safety.default_allow_readonly:false")
+	} else {
+		fmt.Println("· readonly commands          disabled — every command asks for approval")
+	}
 
 	// 3. endpoint reachable + model resolution
 	model, err := resolveModel(c)

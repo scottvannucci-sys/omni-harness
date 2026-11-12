@@ -85,10 +85,13 @@ func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string,
 		}
 	}
 
-	// 2. allow-list: the user pre-approved these command shapes (v1.1) —
-	//    they run without the prompt in every mode, headless included
+	// 2. allow-list: user pre-approved shapes (v1.1), plus the curated
+	//    built-in read-only list (v1.1, default on) — headless included
 	if cmd := commandOf(call); cmd != "" {
 		if a := e.Tools.Env().AllowList(); a != nil && a.Match(cmd) {
+			return "", false
+		}
+		if e.Cfg.DefaultAllowReadonly && tools.MatchBuiltinReadOnly(cmd) {
 			return "", false
 		}
 	}

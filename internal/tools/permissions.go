@@ -203,6 +203,54 @@ func (a *AllowList) Match(command string) bool {
 	return false
 }
 
+// builtinReadOnlyPatterns are the curated shapes the harness pre-approves
+// when safety.default_allow_readonly is on (the default): things that only
+// LOOK. Network commands (curl/Invoke-WebRequest) are deliberately absent —
+// a GET is covered by the read-only web_fetch tool, and POST-able commands
+// are not "read-only" in any enforceable sense.
+var builtinReadOnlyPatterns = []string{
+	`^(dir|ls|gci|get-childitem)\b`,
+	`^(type|cat|get-content)\b`,
+	`^(select-string|findstr|grep|rg)\b`,
+	`^(head|tail|wc)\b`,
+	`^git (status|diff|log|show|branch|remote|tag)\b`,
+	`^(where|which|get-command)\b`,
+	`^(whoami|hostname)\b`,
+	`^(go|python|node|cargo|rustc) (version|--version)\b`,
+}
+
+// hasChainOperator: the built-in list must never match commands that chain,
+// pipe, or redirect — `dir > evil.txt` starts with "dir" but mutates.
+func hasChainOperator(command string) bool {
+	return strings.ContainsAny(command, "|>&;`") || strings.Contains(command, "\n")
+}
+
+// BuiltinReadOnlyAllowList compiles the curated list; Match also refuses
+// chained/redirected commands so a read-only prefix can't smuggle a write.
+func BuiltinReadOnlyAllowList() *AllowList {
+	return builtinReadOnlyOnce
+}
+
+var builtinReadOnlyOnce = buildBuiltinReadOnly()
+
+func buildBuiltinReadOnly() *AllowList {
+	a := &AllowList{}
+	for _, p := range builtinReadOnlyPatterns {
+		if re, err := regexp.Compile("(?i)" + p); err == nil {
+			a.patterns = append(a.patterns, re)
+		}
+	}
+	return a
+}
+
+// MatchBuiltinReadOnly is the guarded match used for the built-in list.
+func MatchBuiltinReadOnly(command string) bool {
+	if hasChainOperator(command) {
+		return false
+	}
+	return BuiltinReadOnlyAllowList().Match(command)
+}
+
 // DenialGuidance is the guidance text for a deny-list stop — the model
 // should understand what happened and adapt, not retry the same call.
 func DenialGuidance(command, pattern string) string {
