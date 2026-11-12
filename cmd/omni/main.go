@@ -127,6 +127,8 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	reg := tools.NewRegistry(tools.NewEnv(workDir, c.maxOutput))
 	reg.Env().SetDenyList(dl)
 	reg.Env().SetAllowList(al)
+	// OS process sandbox (v1.1 arc 4): command trees die with their command
+	reg.Env().SetSandbox(c.sandbox, c.sandboxMemMB)
 	if err := reg.RegisterBuiltins(); err != nil {
 		return nil, err
 	}

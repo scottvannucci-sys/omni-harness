@@ -80,6 +80,7 @@ thinking (dimmed, or live with `-v`), and telemetry (`25.2 tok/s · ctx 10.6k/1.
 | Workspace instructions | drop an `omni.md` in the workspace root (+ optional `~/.omni-harness/instructions.md`) — always loaded into the system prompt, no loading step |
 | Editing & search | the model edits with literal `edit_file` (cheap, exact-match) and finds things with read-only `grep`/`glob` — no approval needed to look; every file change shows a **diff preview** before it lands |
 | Fewer approval prompts | a curated read-only list (`dir`, `cat`, `git status`, `--version`, …) is pre-approved by default (chain-guarded: `dir > x` still asks); add your own via `safety.command_allow_patterns`; the deny-list still wins over everything; disable the built-in list with `default_allow_readonly: false` |
+| Process sandbox | every command runs in a Job Object — spawned trees die with their command (kill-on-close), per-process memory cap; `safety.sandbox: false` to disable |
 | Web lookups | the model fetches pages with the read-only `web_fetch` tool — no approval, no curl; text/JSON only |
 | Review mode | `safety.review_edits: true` routes file edits through approval with the diff shown in the prompt/banner |
 | Background jobs, live | started with `background:true`, output streams into every surface (`[job-001] …`) while the job runs; `job_output`/`job_kill` from the model |

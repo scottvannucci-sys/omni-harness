@@ -5,6 +5,15 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **OS process sandbox** — every `run_command` process (foreground and
+  background jobs) runs inside a Windows Job Object: **kill-on-close reaps
+  the whole spawned tree** when the command completes, is interrupted, or is
+  `job_kill`ed, plus a per-process memory cap (default 2048 MB, config
+  `safety.max_process_memory_mb`). Suspended-creation closes the
+  spawn-escape race; degraded assignment runs unsandboxed with a note (the
+  policy gate is unaffected); `OMNI_SANDBOX=0` disables. Threat model and
+  honest non-goals in `docs/specs/sandbox.md`. Verified live: `job_kill`
+  after a detached `Start-Process` left **zero** stray processes.
 - **Multi-session serve + HTTP auth** — `omni serve` now keeps any number of
   sessions open at once (per-session turn state and approvals; turns on
   different sessions run concurrently, engine listeners are per-turn, every

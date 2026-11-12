@@ -37,6 +37,8 @@ type fileConfig struct {
 		CommandAllowPatterns []string `json:"command_allow_patterns"`
 		ReviewEdits          bool     `json:"review_edits"`
 		DefaultAllowReadonly *bool    `json:"default_allow_readonly"`
+		Sandbox              *bool    `json:"sandbox"`
+		MaxProcessMemoryMB   *int     `json:"max_process_memory_mb"`
 	} `json:"safety"`
 	SessionsDir string `json:"sessions_dir"`
 	MCP         map[string]struct {
@@ -65,6 +67,8 @@ type cfg struct {
 	allowPatterns         []string
 	reviewEdits           bool // write/edit go through approval with a diff
 	defaultAllowReadonly  bool // curated read-only commands pre-approved (default true)
+	sandbox               bool // OS process sandbox (Job Objects); default true
+	sandboxMemMB          int  // per-process memory cap; default 2048 (0 = none)
 	subagents             bool // task tool enabled (v0.6); default true
 	maxTurnTokens         int  // per-turn output budget (0 = unlimited)
 	mcpServers            map[string]mcpServerConfig
@@ -101,6 +105,8 @@ func loadConfig() cfg {
 		reserveOutput:        4096,
 		subagents:            true,
 		defaultAllowReadonly: true,
+		sandbox:              true,
+		sandboxMemMB:         2048,
 	}
 
 	if path, err := configFilePathFn(); err == nil {
@@ -138,6 +144,12 @@ func loadConfig() cfg {
 				c.reviewEdits = fc.Safety.ReviewEdits
 				if fc.Safety.DefaultAllowReadonly != nil {
 					c.defaultAllowReadonly = *fc.Safety.DefaultAllowReadonly
+				}
+				if fc.Safety.Sandbox != nil {
+					c.sandbox = *fc.Safety.Sandbox
+				}
+				if fc.Safety.MaxProcessMemoryMB != nil {
+					c.sandboxMemMB = *fc.Safety.MaxProcessMemoryMB
 				}
 				for name, s := range fc.MCP {
 					if s.Command == "" {
@@ -224,6 +236,9 @@ func loadConfig() cfg {
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_DEFAULT_ALLOW_READONLY")); v == "0" || strings.EqualFold(v, "false") {
 		c.defaultAllowReadonly = false
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_SANDBOX")); v == "0" || strings.EqualFold(v, "false") {
+		c.sandbox = false
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_MAX_TURN_TOKENS")); v != "" {
 		var n int

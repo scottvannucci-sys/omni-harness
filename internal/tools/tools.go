@@ -20,6 +20,10 @@ type Env struct {
 	allow *AllowList // command allow-list (set via SetAllowList; v1.1)
 	Jobs  *Jobs      // background job registry (v0.7)
 
+	// OS process sandbox (v1.1 arc 4; Job Objects on Windows)
+	sandboxOn    bool
+	sandboxMemMB int
+
 	mu        sync.Mutex
 	readFiles map[string]struct{} // absolute paths read this session (write_file gate)
 }
@@ -44,6 +48,16 @@ func (e *Env) AllowList() *AllowList { return e.allow }
 // (v1.1). The engine wires this to its Listener so every UI sees job
 // progress live.
 func (e *Env) SetJobNotifier(n JobNotifier) { e.Jobs.SetNotifier(n) }
+
+// SetSandbox enables the OS process sandbox (Job Objects on Windows:
+// kill-on-close + memory cap) for run_command and background jobs.
+func (e *Env) SetSandbox(enabled bool, maxMemMB int) {
+	e.sandboxOn = enabled
+	e.sandboxMemMB = maxMemMB
+	e.Jobs.SetSandbox(enabled, maxMemMB)
+}
+
+func (e *Env) Sandbox() (bool, int) { return e.sandboxOn, e.sandboxMemMB }
 
 func (e *Env) MarkRead(absPath string) {
 	e.mu.Lock()

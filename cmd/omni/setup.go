@@ -111,6 +111,15 @@ func doctorCmd(args []string) error {
 	} else {
 		fmt.Println("· readonly commands          disabled — every command asks for approval")
 	}
+	if c.sandbox {
+		mem := fmt.Sprintf("%d MB per process", c.sandboxMemMB)
+		if c.sandboxMemMB <= 0 {
+			mem = "no memory cap"
+		}
+		check("process sandbox", "on — command trees die with their command (job object, "+mem+")", true, "disable with safety.sandbox:false")
+	} else {
+		fmt.Println("· process sandbox            disabled — spawned processes are unbounded (not recommended)")
+	}
 	// MCP servers configured: executable check + LIVE handshake probe
 	if len(c.mcpServers) == 0 {
 		fmt.Println("· mcp servers                none configured (optional — see docs/specs/mcp.md)")

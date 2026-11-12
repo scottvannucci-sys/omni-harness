@@ -28,6 +28,7 @@ type Job struct {
 	LogPath string
 	cmd     *exec.Cmd
 	cancel  stdctx.CancelFunc
+	sb      *sandbox // OS process sandbox (nil when disabled/degraded)
 	done    chan struct{}
 	exitErr error
 }
@@ -54,13 +55,15 @@ type JobNotifier func(jobID, chunk string)
 
 // Jobs is the harness-wide registry (one per Env).
 type Jobs struct {
-	mu       sync.Mutex
-	dir      string // .omni/jobs under the workspace
-	seq      atomic.Int64
-	jobs     map[string]*Job
-	order    []string
-	notify   JobNotifier // nil = no streaming
-	lastRead map[string]int64
+	mu           sync.Mutex
+	dir          string // .omni/jobs under the workspace
+	seq          atomic.Int64
+	jobs         map[string]*Job
+	order        []string
+	notify       JobNotifier // nil = no streaming
+	lastRead     map[string]int64
+	sandboxOn    bool
+	sandboxMemMB int
 }
 
 func NewJobs(workDir string) *Jobs {
@@ -69,6 +72,12 @@ func NewJobs(workDir string) *Jobs {
 
 // SetNotifier enables streaming job output to a surface.
 func (jm *Jobs) SetNotifier(n JobNotifier) { jm.notify = n }
+
+// SetSandbox enables the OS process sandbox for new jobs.
+func (jm *Jobs) SetSandbox(enabled bool, maxMemMB int) {
+	jm.sandboxOn = enabled
+	jm.sandboxMemMB = maxMemMB
+}
 
 // Start launches command detached; returns the job. The command runs under
 // its own cancellable context — turn cancellation does not touch it.
@@ -95,13 +104,24 @@ func (jm *Jobs) Start(command string, timeoutSeconds int) (*Job, error) {
 	cmd.Dir = envWorkDirHint(jm.dir) // .omni/jobs sits under the workspace
 
 	j := &Job{ID: id, LogPath: logPath, cmd: cmd, cancel: cancel, done: make(chan struct{})}
+	sandboxOn, sandboxMem := jm.sandboxOn, jm.sandboxMemMB
+	prepareCommand(cmd, sandboxOn)
 	if err := cmd.Start(); err != nil {
 		cancel()
 		logFile.Close()
 		return nil, fmt.Errorf("could not start the command: %v", err)
 	}
+	// OS sandbox: the whole process tree dies with the job (kill-on-close)
+	if sb, serr := sandboxFor(cmd, sandboxOn, sandboxMem); serr != nil {
+		fmt.Fprintf(logFile, "[sandbox] note: job assignment failed (%v) — running without the process-tree sandbox\n", serr)
+	} else {
+		j.sb = sb
+	}
 	go func() {
 		j.exitErr = cmd.Wait()
+		if j.sb != nil {
+			j.sb.close() // reaps any spawned survivors
+		}
 		logFile.Close()
 		close(j.done)
 	}()
@@ -206,6 +226,9 @@ func (jm *Jobs) Kill(id string) (string, error) {
 		return "", fmt.Errorf("job %s already %s (code %d) — nothing to kill", id, status, code)
 	}
 	j.cancel()
+	if j.sb != nil {
+		j.sb.terminate() // tree kill, not just the direct child
+	}
 	select {
 	case <-j.done:
 	case <-time.After(3 * time.Second):

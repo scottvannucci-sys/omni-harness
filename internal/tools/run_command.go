@@ -87,7 +87,23 @@ func (t RunCommand) Exec(ctx context.Context, raw json.RawMessage) (string, erro
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	err := cmd.Run()
+
+	// OS sandbox: suspended creation + Job Object assignment (kill-on-close
+	// + memory cap, v1.1 arc 4); degraded assignment runs unsandboxed
+	on, memMB := t.env.Sandbox()
+	prepareCommand(cmd, on)
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("could not start the command: %v", err)
+	}
+	sb, serr := sandboxFor(cmd, on, memMB)
+	if serr != nil {
+		buf.WriteString(fmt.Sprintf("\n[sandbox] note: process-tree sandbox unavailable (%v) — the policy gate still applies\n", serr))
+	}
+
+	err := cmd.Wait()
+	if sb != nil {
+		sb.close() // kill-on-close reaps spawned survivors
+	}
 
 	out := buf.String()
 	if ctx.Err() != nil {
