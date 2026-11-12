@@ -26,6 +26,9 @@ var (
 type Config struct {
 	MaxSteps           int // default 25
 	MaxToolOutputBytes int
+	// ReviewEdits routes write_file/edit_file through the approval flow with
+	// a diff preview (safety.review_edits, v1.1). Default: preview-only.
+	ReviewEdits bool
 }
 
 func (c *Config) defaults() {
@@ -51,6 +54,11 @@ type Listener interface {
 	// Usage reports one finished model step's telemetry (tok/s EMA, context
 	// estimate vs window).
 	Usage(info UsageInfo)
+	// Preview shows what a file-modifying tool is about to change (unified
+	// diff), before it runs.
+	Preview(path, diff string)
+	// JobOutput streams new output from a background job.
+	JobOutput(jobID, chunk string)
 }
 
 // Engine runs turns against a provider with a tool registry.
@@ -225,6 +233,12 @@ func (e *Engine) execCall(ctx stdctx.Context, sess *session.Session, call provid
 
 	if e.L != nil {
 		e.L.ToolStart(call)
+	}
+	// file-modifying tools show what will change, before it happens (v1.1)
+	if editReviewTools[call.Name] {
+		if path, diff, ok := tools.PreviewFor(call.Name, call.Args, e.Tools.Env()); ok && e.L != nil {
+			e.L.Preview(path, diff)
+		}
 	}
 	start := time.Now()
 

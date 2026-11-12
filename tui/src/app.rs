@@ -213,6 +213,18 @@ impl App {
                         self.window_tokens = window_tokens;
                         let _ = out_tokens;
                     }
+                    Notif::DiffPreview { path, diff, truncated } => {
+                        self.close_stream();
+                        self.push("◇", &format!("diff {path}{}", if truncated { " (capped)" } else { "" }), true);
+                        for ln in diff.lines() {
+                            self.push("", ln, true);
+                        }
+                    }
+                    Notif::JobOutput { job_id, chunk } => {
+                        for ln in chunk.lines() {
+                            self.push(&format!("[{job_id}]"), ln, true);
+                        }
+                    }
                     Notif::Unknown(m) => {
                         self.push("▸", &format!("(unhandled notification: {m})"), true);
                     }

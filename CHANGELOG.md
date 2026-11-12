@@ -5,6 +5,15 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Diff previews for file changes** — before `write_file`/`edit_file` runs, every
+  surface shows a unified diff of what will change (CLI dim block, TUI `◇ diff`,
+  GUI `◇ diff` block). With `safety.review_edits: true` (env
+  `OMNI_REVIEW_EDITS`), file edits additionally route through the approval flow
+  with the diff embedded — chat prints it above the prompt, GUI/TUI show it with
+  the banner. Headless + review_edits = refused with guidance.
+- **Streaming background-job output** — job logs tail into the notification
+  stream (`job.output`), rendered live in the CLI (`[job-001] line`), TUI, and
+  GUI while the job runs.
 - **`edit_file` tool** — literal search/replace editing (token-cheap vs whole-file
   rewrites): exact-match semantics, `replace_all`, workspace-confined, read-gate,
   guidance errors for not-found/ambiguous matches.
@@ -18,6 +27,8 @@ All notable changes to omni-harness. Dates are 2026.
 ### Changed
 - Builtin toolset is now read/write/edit/grep/glob/run_command/job_output/job_kill;
   the system prompt and every surface pick up the new tools automatically.
+- `Listener` gained `Preview` and `JobOutput` (protocol additions are additive:
+  `tool.event{phase:"preview"}`, `job.output`).
 
 ## 1.0.0-rc1 — 2026-11-11
 

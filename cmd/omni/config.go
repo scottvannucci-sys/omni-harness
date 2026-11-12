@@ -34,6 +34,7 @@ type fileConfig struct {
 	Safety struct {
 		CommandDenyPatterns  []string `json:"command_deny_patterns"`
 		CommandAllowPatterns []string `json:"command_allow_patterns"`
+		ReviewEdits          bool     `json:"review_edits"`
 	} `json:"safety"`
 	SessionsDir string `json:"sessions_dir"`
 }
@@ -49,6 +50,7 @@ type cfg struct {
 	reserveOutput         int // tokens kept for the model's reply when compacting
 	denyPatterns          []string
 	allowPatterns         []string
+	reviewEdits           bool // write/edit go through approval with a diff
 	subagents             bool // task tool enabled (v0.6); default true
 }
 
@@ -116,6 +118,7 @@ func loadConfig() cfg {
 				}
 				c.denyPatterns = append(c.denyPatterns, fc.Safety.CommandDenyPatterns...)
 				c.allowPatterns = append(c.allowPatterns, fc.Safety.CommandAllowPatterns...)
+				c.reviewEdits = fc.Safety.ReviewEdits
 				if fc.Engine.Subagents != nil {
 					c.subagents = *fc.Engine.Subagents
 				}
@@ -183,6 +186,9 @@ func loadConfig() cfg {
 				c.allowPatterns = append(c.allowPatterns, p)
 			}
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_REVIEW_EDITS")); v == "1" || strings.EqualFold(v, "true") {
+		c.reviewEdits = true
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_SUBAGENTS")); v == "0" || strings.EqualFold(v, "false") {
 		c.subagents = false

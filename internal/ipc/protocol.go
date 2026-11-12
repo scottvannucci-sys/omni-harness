@@ -37,7 +37,8 @@ const (
 	NotifyCompacted       = "compacted"
 	NotifyTurnComplete    = "turn.complete"
 	NotifyApprovalRequest = "approval.request"
-	NotifyUsage           = "usage" // v1.0: tok/s + context telemetry (additive)
+	NotifyUsage           = "usage"      // v1.0: tok/s + context telemetry (additive)
+	NotifyJobOutput       = "job.output" // v1.1: streaming background-job output
 )
 
 // JSON-RPC error codes used by this server.

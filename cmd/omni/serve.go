@@ -84,6 +84,10 @@ func (h *serveHandler) RequestApproval(ctx stdctx.Context, req engine.ApprovalRe
 	h.mu.Unlock()
 
 	params := map[string]any{"tool": req.Tool, "summary": req.Summary}
+	if req.Diff != "" {
+		params["path"] = req.Path
+		params["diff"] = req.Diff
+	}
 	for _, e := range es {
 		e.Emit(ipc.NotifyApprovalRequest, params)
 	}
@@ -131,6 +135,18 @@ func (l serveListener) Usage(info engine.UsageInfo) {
 		"durationMs":    info.DurationMS,
 		"tokPerSec":     info.TokPerSec,
 	})
+}
+
+// Preview broadcasts what a file-modifying tool is about to change.
+func (l serveListener) Preview(path, diff string) {
+	d, capped := ipc.CapPreview(diff)
+	l.h.emitTurn(ipc.NotifyToolEvent, map[string]any{"phase": "preview", "name": "diff", "path": path, "diff": d, "truncated": capped})
+}
+
+// JobOutput streams background-job output to every attached client.
+func (l serveListener) JobOutput(jobID, chunk string) {
+	c, capped := ipc.CapPreview(chunk)
+	l.h.emitTurn(ipc.NotifyJobOutput, map[string]any{"jobId": jobID, "chunk": c, "truncated": capped})
 }
 
 // ApprovalRequested is a no-op here: the notification is emitted by the

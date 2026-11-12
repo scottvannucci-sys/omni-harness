@@ -30,6 +30,8 @@ const (
 type ApprovalRequest struct {
 	Tool    string
 	Summary string // one-line args preview
+	Path    string `json:",omitempty"` // file-modifying tools: target path
+	Diff    string `json:",omitempty"` // file-modifying tools: what will change
 }
 
 // Approver suspends the turn and returns a human decision. Implementations
@@ -58,6 +60,10 @@ func (e *Engine) ClearGrants() { e.grants = map[string]bool{} }
 const headlessDenial = "Error: this action requires user approval, but no approver is available in headless mode — " +
 	"run `omni chat` or `omni serve` to decide interactively, or restart `omni run` with -auto-approve to allow commands without asking."
 
+// editReviewTools are file-modifying tools that safety.review_edits gates
+// through the approval flow with a diff preview (v1.1).
+var editReviewTools = map[string]bool{"write_file": true, "edit_file": true}
+
 // policyGate decides whether a call may proceed. When the second return is
 // true, the first value is the guidance text to record as the tool result
 // (denied / refused) and the tool must not execute.
@@ -66,7 +72,7 @@ func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string,
 	if !ok {
 		return "", false // unknown-tool guidance handled by dispatch
 	}
-	if tools.PermissionFor(tool) != tools.PermApprovalRequired {
+	if tools.PermissionFor(tool) != tools.PermApprovalRequired && !e.editReviewApplies(call.Name) {
 		return "", false // read-only / workspace-write tools self-police
 	}
 
@@ -94,6 +100,10 @@ func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string,
 
 	// 4. headless default-deny
 	if e.approver == nil {
+		if e.editReviewApplies(call.Name) {
+			return "Error: this file edit requires review (safety.review_edits is on), but no approver is available in headless mode — " +
+				"use `omni chat` or `omni serve` to review the diff, or disable safety.review_edits.", true
+		}
 		return headlessDenial, true
 	}
 
@@ -101,7 +111,13 @@ func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string,
 	if e.L != nil {
 		e.L.ApprovalRequested(call.Name, argSummary(call))
 	}
-	dec, err := e.approver.RequestApproval(ctx, ApprovalRequest{Tool: call.Name, Summary: argSummary(call)})
+	req := ApprovalRequest{Tool: call.Name, Summary: argSummary(call)}
+	if e.editReviewApplies(call.Name) {
+		if path, diff, ok := tools.PreviewFor(call.Name, call.Args, e.Tools.Env()); ok {
+			req.Path, req.Diff = path, diff
+		}
+	}
+	dec, err := e.approver.RequestApproval(ctx, req)
 	switch {
 	case err != nil:
 		return "Error: the turn was interrupted while awaiting approval — the action was NOT executed.", true
@@ -116,6 +132,12 @@ func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string,
 	default: // deny, or any unrecognized answer
 		return fmt.Sprintf("Error: the user declined this action (%s %s) — do not retry it; ask how they would like to proceed or choose a different approach.", call.Name, argSummary(call)), true
 	}
+}
+
+// editReviewApplies: file-modifying tools go through approval with a diff
+// when safety.review_edits is on (v1.1).
+func (e *Engine) editReviewApplies(name string) bool {
+	return e.Cfg.ReviewEdits && editReviewTools[name]
 }
 
 // commandOf extracts the command field from run_command-style arguments.

@@ -132,8 +132,14 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	eng := &engine.Engine{
 		Provider: newProvider(c),
 		Tools:    reg,
-		Cfg:      engine.Config{MaxSteps: maxSteps, MaxToolOutputBytes: c.maxOutput},
+		Cfg:      engine.Config{MaxSteps: maxSteps, MaxToolOutputBytes: c.maxOutput, ReviewEdits: c.reviewEdits},
 	}
+	// stream background-job output to the active surface's listener
+	reg.Env().SetJobNotifier(func(jobID, chunk string) {
+		if eng.L != nil {
+			eng.L.JobOutput(jobID, chunk)
+		}
+	})
 	eng.SetContextWindow(discoverContextWindow(c), c.reserveOutput)
 	eng.SetSummarizer(engine.NewRawSummarizer(c.OpenAIConfig))
 

@@ -40,6 +40,11 @@ func (e *Env) SetAllowList(a *AllowList) { e.allow = a }
 // AllowList returns the installed allow-list (nil-safe).
 func (e *Env) AllowList() *AllowList { return e.allow }
 
+// SetJobNotifier enables streaming background-job output to a surface
+// (v1.1). The engine wires this to its Listener so every UI sees job
+// progress live.
+func (e *Env) SetJobNotifier(n JobNotifier) { e.Jobs.SetNotifier(n) }
+
 func (e *Env) MarkRead(absPath string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()

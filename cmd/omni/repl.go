@@ -147,6 +147,12 @@ func chatCmd(args []string) error {
 type stdinApprover struct{ reader *bufio.Reader }
 
 func (s stdinApprover) RequestApproval(ctx context.Context, req engine.ApprovalRequest) (engine.Decision, error) {
+	if req.Diff != "" {
+		fmt.Printf("\n%s── %s will change ──%s\n", ansiDim, req.Path, ansiReset)
+		for _, ln := range strings.Split(req.Diff, "\n") {
+			fmt.Println(ansiDim + "  " + ln + ansiReset)
+		}
+	}
 	fmt.Printf("\n▸ approval needed: %s %s\n  [y] allow once   [a] allow for this session   [n] decline — decide: ",
 		req.Tool, req.Summary)
 	lineCh := make(chan string, 1)

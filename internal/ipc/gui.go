@@ -84,6 +84,10 @@ function handleNotif(n) {
     case 'tool.event':
       closeStream();
       if (p.phase === 'start') row('▸', p.name + ' ' + (p.argsPreview || ''));
+      else if (p.phase === 'preview') {
+        row('◇', 'diff ' + (p.path || ''), 'dim');
+        (p.diff || '').split('\n').forEach(ln => row('', ln, 'dim'));
+      }
       else row('✓', p.name + ' ' + (p.durationMs || 0) + 'ms ' + firstLine(p.resultPreview || ''), 'dim');
       break;
     case 'compacted':
@@ -93,7 +97,17 @@ function handleNotif(n) {
     case 'approval.request':
       closeStream();
       if (p.status === 'pending') row('▸', 'an approval is pending on the server', 'warn');
-      else { bannerText.textContent = ' ⚠ ' + p.tool + ' ' + (p.summary || ''); banner.style.display = 'block'; }
+      else {
+        if (p.diff) {
+          row('◇', 'diff ' + (p.path || '') + ' — review before deciding', 'warn');
+          (p.diff || '').split('\n').forEach(ln => row('', ln, 'dim'));
+        }
+        bannerText.textContent = ' ⚠ ' + p.tool + ' ' + (p.summary || '');
+        banner.style.display = 'block';
+      }
+      break;
+    case 'job.output':
+      row('[' + (p.jobId || 'job') + ']', p.chunk || '', 'dim');
       break;
     case 'turn.complete':
       closeStream();

@@ -23,6 +23,8 @@ func (nilListener) ToolResult(provider.ToolCall, string, int64) {}
 func (nilListener) Compacted(evicted, kept int)                 {}
 func (nilListener) ApprovalRequested(tool, args string)         {}
 func (nilListener) Usage(info UsageInfo)                        {}
+func (nilListener) Preview(path, diff string)                   {}
+func (nilListener) JobOutput(jobID, chunk string)               {}
 
 func newToolRegistry(t *testing.T) *tools.Registry {
 	t.Helper()

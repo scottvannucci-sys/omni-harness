@@ -51,17 +51,25 @@ are deliberately NOT deny-listed — those are exactly what approvals are for.
 
 ## 4. The approval flow (engine)
 
-`engine.Approver` interface: `RequestApproval(ctx, {Tool, Summary}) (Decision, error)`
-with `allow_once | allow_session | deny`. Order in `policyGate`:
+`engine.Approver` interface: `RequestApproval(ctx, {Tool, Summary, Path, Diff})
+(Decision, error)` with `allow_once | allow_session | deny`. Order in `policyGate`:
 
 1. deny-list (absolute),
-2. session grants (`allow_session` keyed by tool name; cleared on
+2. allow-list (v1.1 — pre-approved command shapes skip the prompt),
+3. session grants (`allow_session` keyed by tool name; cleared on
    `ClearGrants()` — chat sets fresh grants per invocation),
-3. headless default-deny when no approver is installed — guidance names the
+4. headless default-deny when no approver is installed — guidance names the
    three ways to get decisions (`chat`, `serve`, `run -auto-approve`),
-4. the approver. Turn suspension honors `ctx` cancellation: interrupting
+5. the approver. Turn suspension honors `ctx` cancellation: interrupting
    while waiting records `…the action was NOT executed` and returns
    `ErrInterrupted`.
+
+**Review-edits mode (v1.1)**: with `safety.review_edits: true`, `write_file`
+and `edit_file` additionally pass through this flow — the `ApprovalRequest`
+carries the target path and a capped unified diff, so the human reviews what
+will change. Headless + review_edits refuses with guidance; default (off) is
+preview-only: every surface still shows the diff via `tool.event
+{phase:"preview"}` before the tool runs, without asking.
 
 Denied/refused outcomes are always recorded as tool messages (the transcript
 stays provider-valid: an assistant tool_call must be answered), with

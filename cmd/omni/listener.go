@@ -62,6 +62,22 @@ func (l *cliListener) Compacted(evicted, kept int) {
 // decision prompt itself.
 func (l *cliListener) ApprovalRequested(tool, args string) {}
 
+// Preview prints what a file-modifying tool is about to change (dim block).
+func (l *cliListener) Preview(path, diff string) {
+	fmt.Fprintf(l.w, "\n%s▸ diff %s\n", ansiDim, path)
+	for _, ln := range strings.Split(diff, "\n") {
+		fmt.Fprint(l.w, ansiDim+"  "+ln+ansiReset+"\n")
+	}
+	fmt.Fprint(l.w, ansiReset)
+}
+
+// JobOutput streams background-job output as it lands.
+func (l *cliListener) JobOutput(jobID, chunk string) {
+	for _, ln := range strings.Split(strings.TrimRight(chunk, "\n"), "\n") {
+		fmt.Fprintf(l.w, "%s[%s] %s%s\n", ansiDim, jobID, ln, ansiReset)
+	}
+}
+
 // Usage prints a dim telemetry line per step in verbose mode; the final
 // summaries read eng.LastUsage() regardless.
 func (l *cliListener) Usage(info engine.UsageInfo) {

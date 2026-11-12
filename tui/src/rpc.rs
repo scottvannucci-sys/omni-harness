@@ -27,6 +27,10 @@ pub enum Notif {
     ApprovalRequest { tool: String, summary: String, pending: bool },
     /// Step telemetry (v1.0): tok/s EMA + context estimate vs window.
     Usage { context_tokens: i64, window_tokens: i64, out_tokens: i64, tok_per_sec: f64 },
+    /// Unified diff of a file change, before it is applied (v1.1).
+    DiffPreview { path: String, diff: String, truncated: bool },
+    /// Streaming background-job output (v1.1).
+    JobOutput { job_id: String, chunk: String },
     Unknown(String),
 }
 
@@ -210,6 +214,12 @@ fn decode_notif(method: &str, params: &Value) -> Notif {
             let phase = params.get("phase").and_then(|v| v.as_str()).unwrap_or("");
             if phase == "start" {
                 Notif::ToolStart { name: s("name"), args_preview: s("argsPreview") }
+            } else if phase == "preview" {
+                Notif::DiffPreview {
+                    path: s("path"),
+                    diff: s("diff"),
+                    truncated: params.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false),
+                }
             } else {
                 Notif::ToolDone {
                     name: s("name"),
@@ -234,6 +244,7 @@ fn decode_notif(method: &str, params: &Value) -> Notif {
             out_tokens: n("outTokens"),
             tok_per_sec: params.get("tokPerSec").and_then(|v| v.as_f64()).unwrap_or(0.0),
         },
+        "job.output" => Notif::JobOutput { job_id: s("jobId"), chunk: s("chunk") },
         other => Notif::Unknown(other.to_string()),
     }
 }

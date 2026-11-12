@@ -48,18 +48,27 @@ func (j *Job) Status() (string, int) {
 	}
 }
 
+// JobNotifier receives new output chunks as a background job runs
+// (streaming job output, v1.1). Called from the log-tail watcher.
+type JobNotifier func(jobID, chunk string)
+
 // Jobs is the harness-wide registry (one per Env).
 type Jobs struct {
-	mu    sync.Mutex
-	dir   string // .omni/jobs under the workspace
-	seq   atomic.Int64
-	jobs  map[string]*Job
-	order []string
+	mu       sync.Mutex
+	dir      string // .omni/jobs under the workspace
+	seq      atomic.Int64
+	jobs     map[string]*Job
+	order    []string
+	notify   JobNotifier // nil = no streaming
+	lastRead map[string]int64
 }
 
 func NewJobs(workDir string) *Jobs {
-	return &Jobs{dir: filepath.Join(workDir, ".omni", "jobs"), jobs: map[string]*Job{}}
+	return &Jobs{dir: filepath.Join(workDir, ".omni", "jobs"), jobs: map[string]*Job{}, lastRead: map[string]int64{}}
 }
+
+// SetNotifier enables streaming job output to a surface.
+func (jm *Jobs) SetNotifier(n JobNotifier) { jm.notify = n }
 
 // Start launches command detached; returns the job. The command runs under
 // its own cancellable context — turn cancellation does not touch it.
@@ -101,7 +110,61 @@ func (jm *Jobs) Start(command string, timeoutSeconds int) (*Job, error) {
 	jm.jobs[id] = j
 	jm.order = append(jm.order, id)
 	jm.mu.Unlock()
+
+	// stream new log bytes to the notifier until the job ends
+	if jm.notify != nil {
+		go jm.tailStream(j)
+	}
 	return j, nil
+}
+
+// tailStream polls the job log and emits new chunks (capped per event).
+func (jm *Jobs) tailStream(j *Job) {
+	const poll = 400 * time.Millisecond
+	for {
+		select {
+		case <-j.done:
+			jm.emitNew(j)
+			return
+		case <-time.After(poll):
+			jm.emitNew(j)
+		}
+	}
+}
+
+const jobStreamMaxChunk = 4 << 10
+
+func (jm *Jobs) emitNew(j *Job) {
+	st, err := os.Stat(j.LogPath)
+	if err != nil || st.Size() == 0 {
+		return
+	}
+	jm.mu.Lock()
+	last := jm.lastRead[j.ID]
+	size := st.Size()
+	if size <= last {
+		jm.mu.Unlock()
+		return
+	}
+	chunkSize := size - last
+	if chunkSize > jobStreamMaxChunk {
+		last = size - jobStreamMaxChunk // on huge bursts, show the tail
+		chunkSize = jobStreamMaxChunk
+	}
+	jm.lastRead[j.ID] = size
+	notify := jm.notify
+	jm.mu.Unlock()
+
+	f, err := os.Open(j.LogPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	buf := make([]byte, chunkSize)
+	if _, err := f.ReadAt(buf, last); err != nil && err.Error() != "EOF" {
+		return
+	}
+	notify(j.ID, string(buf))
 }
 
 // envWorkDirHint: Jobs is constructed with the workspace root, but Start
