@@ -1,0 +1,66 @@
+# Spec: MCP client support
+
+Target milestone: v1.1 (round 1 = client + bridge + config; round 2 = live
+community-server verification). Owners: `internal/mcp`, `internal/tools/mcp.go`,
+`cmd/omni` (config/doctor/wiring).
+
+## 1. Scope and stance
+
+omni is an **MCP client**: external MCP servers run as child processes, and
+their tools join the model's toolbox alongside the built-ins. omni does not
+(expose itself as an MCP server) in this round. The protocol is the official
+stdio transport: newline-delimited JSON-RPC 2.0 with the 2024-11-05 spec.
+
+## 2. Client (`internal/mcp/client.go`)
+
+- **Start(name, cfg, stderrLog)**: spawn `cfg.Command cfg.Args` (env merged),
+  stderr → `.omni/mcp-<name>.log` (crash debugging without wedging turns),
+  then the `initialize` handshake (`protocolVersion 2024-11-05`, client info)
+  and the `notifications/initialized` notice.
+- **ListTools** → `tools/list`; **CallTool(name, args)** → `tools/call`,
+  content blocks joined as text, `isError` surfaced as a normal result.
+- **Lifecycle**: reply routing by id; a crash fails all in-flight calls and
+  marks the client dead (subsequent calls fail *fast* with "not running" —
+  never a wedged turn); `Close` = stdin close → wait → kill after 3s.
+- Server→client requests are ignored in v1 (logging TODO for sampling).
+
+## 3. Bridge (`internal/tools/mcp.go`)
+
+- One adapter per server tool, registered as **`<server>.<tool>`**
+  (namespaced: no collisions across servers or with builtins).
+- `inputSchema` passes through verbatim (the model sees the server's schema).
+- Result mapping: text content joined; empty → "(the tool returned no
+  output)"; `isError` → guidance error ("adjust the arguments or skip this
+  step"); client failure → guidance naming the server ("may have crashed;
+  tell the user").
+- **Fail closed**: every MCP tool is `approval-required` regardless of what
+  it claims — the human decides per tool (allow_once / allow_session) or
+  allow-lists shapes they trust. The deny-list still runs first.
+
+## 4. Config
+
+```json
+{
+  "mcp": {
+    "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:/path"] },
+    "fetch":      { "command": "uvx", "args": ["mcp-server-fetch"] }
+  }
+}
+```
+
+Servers that fail to start degrade gracefully: a stderr note names the log
+file, the rest of the harness runs without them. `omni doctor` checks each
+configured server's executable (PATH lookup) and prints the line.
+
+## 5. Verification
+
+- `internal/mcp` tests run against a **real helper process**
+  (`internal/mcp/fakemcp`, built on the fly): handshake, tools/list with
+  schemas, echo call, `isError` mapping, and crash → fail-fast guidance.
+- Bridge tests: namespaced registration, schema passthrough, exec through
+  the adapter, guidance on `isError`.
+- Live round-1 check (recorded): config-wired fake server → model called
+  `demo.echo` via the bridge and reported `echo: mcp-live-check`.
+- Round 2 (deferred): live verification against a real community server
+  (`@modelcontextprotocol/server-filesystem` or `mcp-server-fetch`), plus
+  reconnect-on-next-use semantics after a crash mid-session.

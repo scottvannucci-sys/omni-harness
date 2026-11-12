@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -107,6 +108,15 @@ func doctorCmd(args []string) error {
 		check("readonly commands", "pre-approved (dir/ls, type/cat, grep, git status/diff/log, ...)", true, "disable with safety.default_allow_readonly:false")
 	} else {
 		fmt.Println("· readonly commands          disabled — every command asks for approval")
+	}
+	// MCP servers configured
+	if len(c.mcpServers) == 0 {
+		fmt.Println("· mcp servers                none configured (optional — see docs/specs/mcp.md)")
+	} else {
+		for name, sc := range c.mcpServers {
+			_, lookErr := exec.LookPath(sc.Command)
+			check("mcp:"+name, sc.Command+" ["+strings.Join(sc.Args, " ")+"]", lookErr == nil, map[bool]string{true: "", false: "executable not found on PATH"}[lookErr == nil])
+		}
 	}
 
 	// 3. endpoint reachable + model resolution

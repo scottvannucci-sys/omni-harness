@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"omni-harness/internal/engine"
+	"omni-harness/internal/mcp"
 	"omni-harness/internal/provider"
 	"omni-harness/internal/session"
 	"omni-harness/internal/tools"
@@ -143,6 +144,29 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	// always-on instructions: workspace omni.md + user instructions.md
 	if instr, found := tools.LoadInstructions(workDir); found {
 		eng.SetInstructions(instr)
+	}
+
+	// MCP servers (v1.1): their tools join the registry, namespaced
+	// server.tool; every MCP tool is approval-required (fail closed)
+	for name, sc := range c.mcpServers {
+		logPath := filepath.Join(workDir, ".omni", "mcp-"+name+".log")
+		os.MkdirAll(filepath.Dir(logPath), 0o755)
+		logFile, err := os.Create(logPath)
+		if err != nil {
+			return nil, fmt.Errorf("mcp %q: could not open stderr log: %v", name, err)
+		}
+		client, err := mcp.Start(name, mcp.ServerConfig{Command: sc.Command, Args: sc.Args, Env: sc.Env}, logFile)
+		if err != nil {
+			logFile.Close()
+			fmt.Fprintf(os.Stderr, "note: mcp server %q did not start (%v) — its tools are unavailable; see %s\n", name, err, logPath)
+			continue
+		}
+		names, err := tools.RegisterMCPTools(reg, name, client)
+		if err != nil {
+			client.Close()
+			return nil, fmt.Errorf("mcp %q: %v", name, err)
+		}
+		fmt.Fprintf(os.Stderr, "▸ mcp %s: %d tool(s): %s\n", name, len(names), strings.Join(names, ", "))
 	}
 	eng.SetContextWindow(discoverContextWindow(c), c.reserveOutput)
 	eng.SetSummarizer(engine.NewRawSummarizer(c.OpenAIConfig))

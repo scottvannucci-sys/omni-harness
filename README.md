@@ -72,6 +72,7 @@ thinking (dimmed, or live with `-v`), and telemetry (`25.2 tok/s · ctx 10.6k/1.
 | Branch an experiment | `omni run -resume <id> -fork-at <n> "what if…"` — copies messages 0..n into a new session, source untouched |
 | Skills | drop `skills/*.md` files (front-matter `description:` optional); the model sees the catalog and loads full text via `load_skill` |
 | Sub-agents | the model delegates self-contained subtasks via its `task` tool; children cannot recurse and share the same approvals |
+| MCP servers | add `"mcp": { "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:/data"] } }` — their tools appear as `filesystem.*`, fail-closed to approval |
 | Long-running commands | `run_command(background:true)` → job id → `job_output` poll / `job_kill`; jobs survive Ctrl-C |
 | Context management | automatic: calibrated token estimates, auto-discovered context window, whole-turn compaction with model-written rolling summaries (recorded in the transcript) |
 | Telemetry | per-step tok/s and context-used vs window in every surface |

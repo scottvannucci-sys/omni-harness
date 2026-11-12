@@ -38,6 +38,17 @@ type fileConfig struct {
 		DefaultAllowReadonly *bool    `json:"default_allow_readonly"`
 	} `json:"safety"`
 	SessionsDir string `json:"sessions_dir"`
+	MCP         map[string]struct {
+		Command string            `json:"command"`
+		Args    []string          `json:"args,omitempty"`
+		Env     map[string]string `json:"env,omitempty"`
+	} `json:"mcp"`
+}
+
+type mcpServerConfig struct {
+	Command string
+	Args    []string
+	Env     map[string]string
 }
 
 type cfg struct {
@@ -54,6 +65,7 @@ type cfg struct {
 	reviewEdits           bool // write/edit go through approval with a diff
 	defaultAllowReadonly  bool // curated read-only commands pre-approved (default true)
 	subagents             bool // task tool enabled (v0.6); default true
+	mcpServers            map[string]mcpServerConfig
 }
 
 func configFilePath() (string, error) {
@@ -124,6 +136,15 @@ func loadConfig() cfg {
 				c.reviewEdits = fc.Safety.ReviewEdits
 				if fc.Safety.DefaultAllowReadonly != nil {
 					c.defaultAllowReadonly = *fc.Safety.DefaultAllowReadonly
+				}
+				for name, s := range fc.MCP {
+					if s.Command == "" {
+						continue
+					}
+					if c.mcpServers == nil {
+						c.mcpServers = map[string]mcpServerConfig{}
+					}
+					c.mcpServers[name] = mcpServerConfig{Command: s.Command, Args: s.Args, Env: s.Env}
 				}
 				if fc.Engine.Subagents != nil {
 					c.subagents = *fc.Engine.Subagents

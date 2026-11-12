@@ -17,6 +17,11 @@ All notable changes to omni-harness. Dates are 2026.
   session.
 
 ### Added
+- **MCP client support (round 1)** — configure `mcp.servers` in the config and
+  their tools join the toolbox as `<server>.<tool>` (JSON-schema passthrough,
+  text results, `isError` → guidance, fail-closed approval-required, crash →
+  fail-fast guidance, stderr per-server logs, doctor checks). Verified live
+  against an in-repo fake MCP server; community-server verification next.
 - **Workspace instructions (`omni.md`)** — an `omni.md` in the workspace root plus
   `~/.omni-harness/instructions.md` are automatically prepended to the system
   prompt on every session (capped at 12k chars). Always-on guidance; no loading step.
