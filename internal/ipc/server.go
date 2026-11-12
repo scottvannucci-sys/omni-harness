@@ -147,23 +147,31 @@ func CapPreview(s string) (string, bool) {
 type Server struct {
 	w   io.Writer
 	wmu sync.Mutex
-	h   Handler
+	// respCapture, when set, redirects direct responses (not notifications)
+	// to a buffer — the HTTP transport's request/response bridge.
+	respCapture func([]byte)
+	h           Handler
 }
 
 func NewServer(w io.Writer, h Handler) *Server {
 	return &Server{w: w, h: h}
 }
 
-// write serializes one framed message out.
+// write serializes one framed message out. With respCapture set, responses
+// go to the captor and notifications still go to w (the SSE stream).
 func (s *Server) write(b []byte) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	if s.respCapture != nil {
+		s.respCapture(b)
+		return nil
+	}
 	return WriteMessage(s.w, b)
 }
 
-// Serve reads requests until EOF or ctx cancellation. In-flight request
-// goroutines are not aborted: a turn keeps running after its client
-// disconnects (the reconnect story depends on this).
+// Serve reads newline-delimited requests until EOF or ctx cancellation
+// (the stdio/UDS/TCP transport). In-flight request goroutines are not
+// aborted: a turn keeps running after its client disconnects.
 func (s *Server) Serve(ctx context.Context, r io.Reader) {
 	s.h.Attach(s)
 	defer s.h.Detach(s)
@@ -189,6 +197,34 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) {
 		}
 		go s.dispatch(req)
 	}
+}
+
+// Handle processes ONE already-parsed request and returns the encoded
+// response — the entry point for request/response transports like HTTP
+// (POST /rpc). Streaming notifications still flow through Emit to every
+// attached emitter, including this connection's.
+func (s *Server) Handle(req *Request) []byte {
+	if len(req.ID) == 0 || string(req.ID) == "null" {
+		return nil
+	}
+	var (
+		out  []byte
+		done = make(chan struct{})
+	)
+	// dispatch writes via s.write; intercept by capturing into a buffer
+	s.wmu.Lock()
+	prev := s.respCapture
+	s.respCapture = func(b []byte) { out = append(out, b...) }
+	s.wmu.Unlock()
+	go func() {
+		defer close(done)
+		s.dispatch(req)
+	}()
+	<-done
+	s.wmu.Lock()
+	s.respCapture = prev
+	s.wmu.Unlock()
+	return out
 }
 
 func (s *Server) tryWrite(b []byte, err error) {

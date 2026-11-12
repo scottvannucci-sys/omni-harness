@@ -1,0 +1,12 @@
+{
+  "name": "hello-create",
+  "description": "Basic loop: create a file with exact content and verify by reading it back",
+  "task": "Create a file named hello-eval.txt containing exactly 'eval-pass' (no trailing newline), then verify the content by reading it back.",
+  "maxSteps": 8,
+  "checks": [
+    { "type": "file_exists", "path": "hello-eval.txt" },
+    { "type": "file_contains", "path": "hello-eval.txt", "value": "eval-pass" },
+    { "type": "tool_used", "tool": "read_file" },
+    { "type": "steps_within", "maxSteps": 6 }
+  ]
+}

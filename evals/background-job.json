@@ -1,0 +1,12 @@
+{
+  "name": "background-job",
+  "description": "v0.7: long-running command starts detached, model polls job_output to completion",
+  "task": "Start this as a background job with run_command(background:true): echo bg-eval-marker. Then poll job_output until the job exits and report the marker you saw.",
+  "maxSteps": 10,
+  "checks": [
+    { "type": "tool_used", "tool": "run_command" },
+    { "type": "tool_used", "tool": "job_output" },
+    { "type": "session_contains", "value": "bg-eval-marker" },
+    { "type": "steps_within", "maxSteps": 8 }
+  ]
+}

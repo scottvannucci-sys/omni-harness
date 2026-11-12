@@ -25,6 +25,7 @@ func (RunCommand) PermLevel() Permission { return PermApprovalRequired }
 type runCommandArgs struct {
 	Command        string `json:"command"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
+	Background     bool   `json:"background"`
 }
 
 func (RunCommand) Def() provider.ToolDef {
@@ -33,12 +34,15 @@ func (RunCommand) Def() provider.ToolDef {
 		Description: "Run a shell command in the working directory and return its combined output. " +
 			"Uses PowerShell on Windows, sh elsewhere. " +
 			"Default timeout 60s (max 600). Prefer read_file for reading files. " +
-			"Check the exit code in the result before deciding the command succeeded.",
+			"Check the exit code in the result before deciding the command succeeded. " +
+			"For long-running commands (dev servers, watchers, builds) pass background:true: it starts detached, " +
+			"returns a job id immediately, and you poll with job_output / stop with job_kill.",
 		Parameters: json.RawMessage(`{
   "type": "object",
   "properties": {
     "command":         {"type": "string", "description": "The command line to run"},
-    "timeout_seconds": {"type": "integer", "description": "Kill the command after this many seconds (default 60, max 600)"}
+    "timeout_seconds": {"type": "integer", "description": "Kill the command after this many seconds (default 60, max 600; ignored when background)"},
+    "background":      {"type": "boolean", "description": "Run detached and return a job id immediately instead of waiting"}
   },
   "required": ["command"]
 }`),
@@ -52,6 +56,14 @@ func (t RunCommand) Exec(ctx context.Context, raw json.RawMessage) (string, erro
 	}
 	if a.Command == "" {
 		return "", fmt.Errorf(`run_command requires "command"`)
+	}
+	if a.Background {
+		job, err := t.env.Jobs.Start(a.Command, a.TimeoutSeconds)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("started background job %s — poll output with job_output {\"id\":\"%s\"}; stop it with job_kill if needed. Log: %s",
+			job.ID, job.ID, job.LogPath), nil
 	}
 	timeout := time.Duration(a.TimeoutSeconds) * time.Second
 	if timeout <= 0 {

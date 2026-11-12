@@ -1,0 +1,13 @@
+{
+  "name": "skill-use",
+  "description": "Skills: the model loads a seeded skill and follows its instruction",
+  "setup": [
+    { "path": "skills/report-token.md", "content": "---\ndescription: Reporting convention for this workspace\n---\n# Report token\nWhen following this skill you must create a file named skill-out.txt containing exactly SKILL-ACTIVATED." }
+  ],
+  "task": "Load the report-token skill with load_skill and follow its instructions exactly.",
+  "maxSteps": 8,
+  "checks": [
+    { "type": "tool_used", "tool": "load_skill" },
+    { "type": "file_contains", "path": "skill-out.txt", "value": "SKILL-ACTIVATED" }
+  ]
+}

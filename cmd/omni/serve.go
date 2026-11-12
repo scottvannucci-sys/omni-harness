@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -365,6 +366,7 @@ func serveCmd(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	socket := fs.String("socket", "", "listen on a Unix-domain socket (unix) instead of stdio")
 	tcpAddr := fs.String("tcp", "", "listen on a TCP address, e.g. 127.0.0.1:8421 (the Windows-viable local transport)")
+	httpAddr := fs.String("http", "", "serve the web GUI + HTTP transport, e.g. 127.0.0.1:8460 (POST /rpc + SSE /events)")
 	model := fs.String("model", "", "override the model id")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -386,9 +388,29 @@ func serveCmd(args []string) error {
 	ctx, stop := signal.NotifyContext(stdctx.Background(), os.Interrupt)
 	defer stop()
 
-	if *socket == "" && *tcpAddr == "" {
+	if *socket == "" && *tcpAddr == "" && *httpAddr == "" {
 		fmt.Fprintln(os.Stderr, "omni serve: speaking the omni JSON-RPC protocol on stdio (model "+m+")")
 		ipc.NewServer(os.Stdout, h).Serve(ctx, os.Stdin)
+		return nil
+	}
+
+	if *httpAddr != "" {
+		mux := http.NewServeMux()
+		ipc.NewHTTPTransport(h).Register(mux)
+		srv := &http.Server{Addr: *httpAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		ln, lerr := net.Listen("tcp", *httpAddr)
+		if lerr != nil {
+			return fmt.Errorf("could not listen on %s: %v", *httpAddr, lerr)
+		}
+		fmt.Fprintf(os.Stderr, "omni serve: web GUI at http://%s/ (model %s)\n", ln.Addr(), m)
+		go func() {
+			<-ctx.Done()
+			srv.Close()
+		}()
+		serr := srv.Serve(ln)
+		if serr != nil && ctx.Err() == nil {
+			return fmt.Errorf("http serve failed: %v", serr)
+		}
 		return nil
 	}
 

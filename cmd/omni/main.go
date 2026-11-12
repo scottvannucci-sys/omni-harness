@@ -39,6 +39,8 @@ func main() {
 		err = ipcClientCmd(os.Args[2:])
 	case "sessions":
 		err = sessionsCmd(os.Args[2:])
+	case "eval":
+		err = evalCmd(os.Args[2:])
 	case "models":
 		err = modelsCmd(os.Args[2:])
 	case "help", "-h", "--help":

@@ -17,13 +17,14 @@ type Env struct {
 	MaxOutputBytes int    // hard cap applied by the engine; tools also self-cap
 
 	deny *DenyList // command deny-list (set via SetDenyList)
+	Jobs *Jobs     // background job registry (v0.7)
 
 	mu        sync.Mutex
 	readFiles map[string]struct{} // absolute paths read this session (write_file gate)
 }
 
 func NewEnv(workDir string, maxOutputBytes int) *Env {
-	return &Env{WorkDir: workDir, MaxOutputBytes: maxOutputBytes, readFiles: map[string]struct{}{}}
+	return &Env{WorkDir: workDir, MaxOutputBytes: maxOutputBytes, Jobs: NewJobs(workDir), readFiles: map[string]struct{}{}}
 }
 
 // SetDenyList installs the command deny-list (nil = deny nothing at this gate).
@@ -64,9 +65,9 @@ func NewRegistry(env *Env) *Registry {
 
 func (r *Registry) Env() *Env { return r.env }
 
-// RegisterBuiltins adds the v0.0 builtin toolset.
+// RegisterBuiltins adds the builtin toolset (v0.7 includes job tools).
 func (r *Registry) RegisterBuiltins() error {
-	for _, t := range []Tool{NewReadFile(r.env), NewWriteFile(r.env), NewRunCommand(r.env)} {
+	for _, t := range []Tool{NewReadFile(r.env), NewWriteFile(r.env), NewRunCommand(r.env), NewJobOutput(r.env.Jobs), NewJobKill(r.env.Jobs)} {
 		if err := r.Register(t); err != nil {
 			return err
 		}

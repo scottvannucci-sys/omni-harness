@@ -1,0 +1,136 @@
+package ipc
+
+// indexHTML is the omni web GUI: a single vanilla-JS page, no build step,
+// no dependencies — a pure protocol client over /rpc + /events. Embedded so
+// `omni serve --http` needs no assets on disk.
+
+const indexHTML = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>omni — agent harness</title>
+<style>
+  :root { --bg:#141416; --fg:#d7d7db; --dim:#6a6a72; --ok:#7ec699; --warn:#e5c07b; --err:#e06c75; --accent:#61afef; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 ui-monospace,Consolas,monospace; display:flex; flex-direction:column; height:100vh; }
+  header { padding:8px 14px; border-bottom:1px solid #26262b; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #log { flex:1; overflow-y:auto; padding:10px 14px; }
+  .row { margin:2px 0; white-space:pre-wrap; word-break:break-word; }
+  .pref { color:var(--dim); user-select:none; }
+  .dim { color:var(--dim); }
+  .ok { color:var(--ok); } .err { color:var(--err); } .warn { color:var(--warn); }
+  form { display:flex; border-top:1px solid #26262b; }
+  #in { flex:1; background:transparent; border:0; outline:0; color:var(--fg); font:inherit; padding:12px 14px; }
+  #send { background:transparent; border:0; color:var(--accent); font:inherit; padding:0 18px; cursor:pointer; }
+  .banner { background:#3a1d20; color:var(--err); padding:8px 14px; border-top:1px solid #26262b; display:none; }
+  .banner button { float:right; margin-left:8px; background:#5c2a2f; color:var(--fg); border:0; padding:2px 10px; cursor:pointer; font:inherit; }
+</style>
+</head>
+<body>
+<header id="hdr">omni — connecting…</header>
+<div id="log"></div>
+<div class="banner" id="approval">
+  <span id="approvalText"></span>
+  <button onclick="respond('allow_once')">once</button>
+  <button onclick="respond('allow_session')">session</button>
+  <button onclick="respond('deny')">deny</button>
+</div>
+<form id="f"><input id="in" autocomplete="off" placeholder="type a task, Enter to run"><button id="send">run</button></form>
+<script>
+const log = document.getElementById('log'), hdr = document.getElementById('hdr'),
+      banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
+      form = document.getElementById('f'), input = document.getElementById('in');
+let sessionId = null, nextId = 1, pending = {};
+
+function row(prefix, text, cls) {
+  const d = document.createElement('div'); d.className = 'row';
+  const p = document.createElement('span'); p.className = 'pref'; p.textContent = prefix.padStart(9) + ' ';
+  const t = document.createElement('span'); if (cls) t.className = cls; t.textContent = text;
+  d.appendChild(p); d.appendChild(t); log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+}
+let streamEl = null;
+function stream(text) {
+  if (!streamEl) {
+    const d = document.createElement('div'); d.className = 'row';
+    const p = document.createElement('span'); p.className = 'pref'; p.textContent = '     omni ';
+    const t = document.createElement('span'); t.textContent = text;
+    d.appendChild(p); d.appendChild(t); log.appendChild(d);
+    streamEl = t;
+  } else { streamEl.textContent += text; }
+  log.scrollTop = log.scrollHeight;
+}
+function closeStream() { streamEl = null; log.appendChild(document.createElement('div')); log.scrollTop = log.scrollHeight; }
+
+async function rpc(method, params) {
+  const id = nextId++;
+  const res = await fetch('/rpc', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({jsonrpc:'2.0', id, method, params})});
+  const v = await res.json();
+  if (v.error) throw new Error(v.error.message);
+  return v.result;
+}
+
+function respond(decision) {
+  banner.style.display = 'none';
+  rpc('approval.respond', {decision}).catch(e => row('▸', 'approval failed: ' + e.message, 'err'));
+}
+
+function handleNotif(n) {
+  const p = n.params || {};
+  switch (n.method) {
+    case 'stream.delta': stream(p.text); break;
+    case 'stream.reasoning': break;
+    case 'tool.event':
+      closeStream();
+      if (p.phase === 'start') row('▸', p.name + ' ' + (p.argsPreview || ''));
+      else row('✓', p.name + ' ' + (p.durationMs || 0) + 'ms ' + firstLine(p.resultPreview || ''), 'dim');
+      break;
+    case 'compacted':
+      closeStream();
+      row('▸', 'compacted: ' + p.evicted + ' folded into summary, ' + p.kept + ' kept', 'dim');
+      break;
+    case 'approval.request':
+      closeStream();
+      if (p.status === 'pending') row('▸', 'an approval is pending on the server', 'warn');
+      else { bannerText.textContent = ' ⚠ ' + p.tool + ' ' + (p.summary || ''); banner.style.display = 'block'; }
+      break;
+    case 'turn.complete':
+      closeStream();
+      const cls = p.reason === 'done' ? 'ok' : (p.reason === 'interrupted' ? 'warn' : (p.error ? 'err' : 'warn'));
+      row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : '') + ' · ' + (p.durationMs || 0) + 'ms · tokens ' + (p.tokensIn || 0) + '/' + (p.tokensOut || 0), cls);
+      break;
+  }
+}
+function firstLine(s) { return s.split('\n')[0].slice(0, 100); }
+
+const es = new EventSource('/events');
+es.onmessage = e => { try { handleNotif(JSON.parse(e.data)); } catch {} };
+es.onerror = () => { hdr.textContent = 'omni — event stream lost (reconnecting…)'; };
+
+async function boot() {
+  try {
+    const init = await rpc('initialize', {protocol: 1, client: 'web-gui'});
+    hdr.textContent = 'omni — ' + (init.model || '?') + ' @ ' + (init.baseUrl || '');
+    sessionId = (await rpc('session.new', {})).sessionId;
+    row('▸', 'session ' + sessionId + ' — type a task', 'dim');
+  } catch (e) {
+    hdr.textContent = 'omni — ' + e.message;
+  }
+}
+boot();
+
+form.onsubmit = async ev => {
+  ev.preventDefault();
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  row('    you', text);
+  try {
+    await rpc('turn.submit', {sessionId, text, idempotencyKey: 'gui-' + Date.now() + '-' + Math.random().toString(36).slice(2)});
+  } catch (e) { row('▸', e.message, 'err'); }
+};
+</script>
+</body>
+</html>
+`
