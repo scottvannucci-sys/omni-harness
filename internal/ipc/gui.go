@@ -18,6 +18,12 @@ header #hdr { flex:1; overflow:hidden; text-overflow:ellipsis; }
 header select, header button { background:#1e1e22; color:var(--fg); border:1px solid #33333a; font:12px ui-monospace,Consolas,monospace; padding:2px 6px; cursor:pointer; max-width:340px; }
   #log { flex:1; overflow-y:auto; padding:10px 14px; }
   .row { margin:2px 0; white-space:pre-wrap; word-break:break-word; }
+  #tabs { display:flex; gap:4px; padding:4px 14px 0; border-bottom:1px solid #26262b; overflow-x:auto; }
+  .tab { background:#1e1e22; color:var(--dim); border:1px solid #33333a; border-bottom:none; font:12px ui-monospace,Consolas,monospace; padding:3px 10px; cursor:pointer; white-space:nowrap; }
+  .tab.active { color:var(--fg); background:#26262b; }
+  #log { flex:1; overflow-y:auto; padding:10px 14px; }
+  .logview { display:none; }
+  .logview.active { display:block; }
   .mdcode { background:#1a1a1e; border:1px solid #2a2a30; padding:8px 10px; margin:6px 0; overflow-x:auto; white-space:pre; font-size:13px; }
   .mdh { font-weight:bold; margin:8px 0 2px; }
   .row ul, .row ol { margin:2px 0; padding-left:22px; }
@@ -35,15 +41,15 @@ header select, header button { background:#1e1e22; color:var(--fg); border:1px s
 <body>
 <header>
   <span id="hdr">omni — connecting…</span>
-  <select id="sessionPick" title="pick a session"></select>
   <button id="newBtn" title="start a new session">+ new</button>
 </header>
+<div id="tabs"></div>
 <div id="log"></div>
 <div class="banner" id="approval">
   <span id="approvalText"></span>
-  <button onclick="respond('allow_once')">once</button>
-  <button onclick="respond('allow_session')">session</button>
-  <button onclick="respond('deny')">deny</button>
+  <button onclick="respond('allow_once', banner.dataset.sid)">once</button>
+  <button onclick="respond('allow_session', banner.dataset.sid)">session</button>
+  <button onclick="respond('deny', banner.dataset.sid)">deny</button>
 </div>
 <form id="f"><input id="in" autocomplete="off" placeholder="type a task, Enter to run"><button id="send">run</button></form>
 <script>
@@ -107,31 +113,70 @@ function mdToHtml(src) {
 const log = document.getElementById('log'), hdr = document.getElementById('hdr'),
       banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
       form = document.getElementById('f'), input = document.getElementById('in'),
-      sessionPick = document.getElementById('sessionPick'), newBtn = document.getElementById('newBtn');
-let sessionId = null, nextId = 1, pending = {}, inputHistory = [], historyPos = -1;
+      tabsEl = document.getElementById('tabs'), newBtn = document.getElementById('newBtn');
+let nextId = 1, pending = {};
 
-function row(prefix, text, cls) {
+// ── per-session views (multi-session GUI, v1.1) ─────────────────────────
+// Each open session owns a hidden log div and its own input history; tabs
+// switch between them. Notifications carry sessionId and route themselves.
+const views = {};            // sid → {el, streamEl, inputHistory, historyPos}
+let activeSid = null;
+
+function viewOf(sid) {
+  if (!views[sid]) {
+    const el = document.createElement('div');
+    el.className = 'logview';
+    log.appendChild(el);
+    views[sid] = {el, streamEl: null, inputHistory: [], historyPos: -1};
+  }
+  return views[sid];
+}
+function renderTabs() {
+  tabsEl.innerHTML = '';
+  for (const sid of Object.keys(views)) {
+    const b = document.createElement('button');
+    b.className = 'tab' + (sid === activeSid ? ' active' : '');
+    b.textContent = sid.slice(0, 13);
+    b.onclick = () => switchSession(sid);
+    tabsEl.appendChild(b);
+  }
+  const plus = document.createElement('button');
+  plus.className = 'tab'; plus.textContent = '+'; plus.title = 'open another session';
+  plus.onclick = () => newSession();
+  tabsEl.appendChild(plus);
+}
+
+function row(prefix, text, cls, sid) {
+  if (sid === undefined) sid = activeSid;
+  const v = viewOf(sid);
   const d = document.createElement('div'); d.className = 'row';
   const p = document.createElement('span'); p.className = 'pref'; p.textContent = prefix.padStart(9) + ' ';
   const t = document.createElement('span'); if (cls) t.className = cls;
   // assistant text renders as markdown; everything else stays plain
   if (prefix.trim() === 'omni' && !cls) t.innerHTML = mdToHtml(text);
   else t.textContent = text;
-  d.appendChild(p); d.appendChild(t); log.appendChild(d);
-  log.scrollTop = log.scrollHeight;
+  d.appendChild(p); d.appendChild(t); v.el.appendChild(d);
+  if (sid === activeSid) v.el.parentElement.scrollTop = v.el.parentElement.scrollHeight;
 }
-let streamEl = null;
-function stream(text) {
-  if (!streamEl) {
+function stream(text, sid) {
+  if (sid === undefined) sid = activeSid;
+  const v = viewOf(sid);
+  if (!v.streamEl) {
     const d = document.createElement('div'); d.className = 'row';
     const p = document.createElement('span'); p.className = 'pref'; p.textContent = '     omni ';
     const t = document.createElement('span'); t.textContent = text;
-    d.appendChild(p); d.appendChild(t); log.appendChild(d);
-    streamEl = t;
-  } else { streamEl.textContent += text; }
-  log.scrollTop = log.scrollHeight;
+    d.appendChild(p); d.appendChild(t); v.el.appendChild(d);
+    v.streamEl = t;
+  } else { v.streamEl.textContent += text; }
+  if (sid === activeSid) v.el.parentElement.scrollTop = v.el.parentElement.scrollHeight;
 }
-function closeStream() { streamEl = null; log.appendChild(document.createElement('div')); log.scrollTop = log.scrollHeight; }
+function closeStream(sid) {
+  if (sid === undefined) sid = activeSid;
+  const v = viewOf(sid);
+  v.streamEl = null;
+  v.el.appendChild(document.createElement('div'));
+  if (sid === activeSid) v.el.parentElement.scrollTop = v.el.parentElement.scrollHeight;
+}
 
 async function rpc(method, params) {
   const id = nextId++;
@@ -142,52 +187,57 @@ async function rpc(method, params) {
   return v.result;
 }
 
-function respond(decision) {
+function respond(decision, sid) {
   banner.style.display = 'none';
-  rpc('approval.respond', {decision}).catch(e => row('▸', 'approval failed: ' + e.message, 'err'));
+  const params = {decision};
+  if (sid) params.sessionId = sid;
+  rpc('approval.respond', params).catch(e => row('▸', 'approval failed: ' + e.message, 'err'));
 }
 
 function handleNotif(n) {
   const p = n.params || {};
+  const sid = p.sessionId || activeSid; // session-tagged routing
   switch (n.method) {
-    case 'stream.delta': stream(p.text); break;
+    case 'stream.delta': stream(p.text, sid); break;
     case 'stream.reasoning': break;
     case 'tool.event':
-      closeStream();
-      if (p.phase === 'start') row('▸', p.name + ' ' + (p.argsPreview || ''));
+      closeStream(sid);
+      if (p.phase === 'start') row('▸', p.name + ' ' + (p.argsPreview || ''), '', sid);
       else if (p.phase === 'preview') {
-        row('◇', 'diff ' + (p.path || ''), 'dim');
-        (p.diff || '').split('\n').forEach(ln => row('', ln, 'dim'));
+        row('◇', 'diff ' + (p.path || '') + ' — review before deciding', 'dim', sid);
+        (p.diff || '').split('\n').forEach(ln => row('', ln, 'dim', sid));
       }
-      else row('✓', p.name + ' ' + (p.durationMs || 0) + 'ms ' + firstLine(p.resultPreview || ''), 'dim');
+      else row('✓', p.name + ' ' + (p.durationMs || 0) + 'ms ' + firstLine(p.resultPreview || ''), 'dim', sid);
       break;
     case 'compacted':
-      closeStream();
-      row('▸', 'compacted: ' + p.evicted + ' folded into summary, ' + p.kept + ' kept', 'dim');
+      closeStream(sid);
+      row('▸', 'compacted: ' + p.evicted + ' folded into summary, ' + p.kept + ' kept', 'dim', sid);
       break;
     case 'approval.request':
-      closeStream();
-      if (p.status === 'pending') row('▸', 'an approval is pending on the server', 'warn');
+      closeStream(sid);
+      if (p.status === 'pending') row('▸', 'an approval is pending on the server', 'warn', sid);
       else {
         if (p.diff) {
-          row('◇', 'diff ' + (p.path || '') + ' — review before deciding', 'warn');
-          (p.diff || '').split('\n').forEach(ln => row('', ln, 'dim'));
+          row('◇', 'diff ' + (p.path || '') + ' — review before deciding', 'warn', sid);
+          (p.diff || '').split('\n').forEach(ln => row('', ln, 'dim', sid));
         }
-        bannerText.textContent = ' ⚠ ' + p.tool + ' ' + (p.summary || '');
+        bannerText.textContent = ' ⚠ ' + p.tool + ' ' + (p.summary || '') + (sid ? '  (session ' + sid.slice(0, 8) + ')' : '');
         banner.style.display = 'block';
+        banner.dataset.sid = sid || '';
       }
       break;
     case 'job.output':
-      row('[' + (p.jobId || 'job') + ']', p.chunk || '', 'dim');
+      row('[' + (p.jobId || 'job') + ']', p.chunk || '', 'dim', sid);
       break;
     case 'turn.complete':
-      closeStream();
+      closeStream(sid);
       const cls = p.reason === 'done' ? 'ok' : (p.reason === 'interrupted' ? 'warn' : (p.error ? 'err' : 'warn'));
-      row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : '') + ' · ' + (p.durationMs || 0) + 'ms · tokens ' + (p.tokensIn || 0) + '/' + (p.tokensOut || 0), cls);
+      row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : '') + ' · ' + (p.durationMs || 0) + 'ms · tokens ' + (p.tokensIn || 0) + '/' + (p.tokensOut || 0), cls, sid);
       break;
     case 'usage':
+      if (sid && sid !== activeSid) break; // telemetry belongs to the visible tab
       const ctxS = p.windowTokens > 0 ? (p.contextTokens/1000).toFixed(1) + 'k / ' + (p.windowTokens/1000).toFixed(0) + 'k' : (p.contextTokens/1000).toFixed(1) + 'k';
-      hdr.textContent = hdrBase + ' · ' + (p.tokPerSec || 0).toFixed(1) + ' tok/s · ctx ' + ctxS;
+      hdr.textContent = hdrBase + ' · session ' + (activeSid || '').slice(0, 8) + ' · ' + (p.tokPerSec || 0).toFixed(1) + ' tok/s · ctx ' + ctxS;
       break;
   }
 }
@@ -199,7 +249,8 @@ es.onmessage = e => { try { handleNotif(JSON.parse(e.data)); } catch {} };
 es.onerror = () => { hdr.textContent = 'omni — event stream lost (reconnecting…)'; };
 
 // boot: the GUI NEVER has a null session — reload auto-resumes the most
-// recent one (reload-and-continue is the default), or creates one.
+// recent one (reload-and-continue is the default), or creates one. More
+// sessions open as tabs on demand.
 async function boot() {
   try {
     const init = await rpc('initialize', {protocol: 1, client: 'web-gui'});
@@ -212,70 +263,46 @@ async function boot() {
   }
 }
 
-function renderSnapshot(snap) {
-  // replay a resumed session's history into the log
+function renderSnapshot(snap, sid) {
+  // replay a resumed session's history into its view
   const msgs = (snap && snap.messages) || [];
   for (const m of msgs) {
     if (!m.content) continue;
     const prefix = m.summary ? ' summary' : (m.role === 'user' ? '    you' : (m.role === 'assistant' ? '     omni' : '    tool'));
-    row(prefix, m.content.length > 2000 ? m.content.slice(0, 2000) + ' …' : m.content, m.summary ? 'dim' : '');
-    closeStream();
+    row(prefix, m.content.length > 2000 ? m.content.slice(0, 2000) + ' …' : m.content, m.summary ? 'dim' : '', sid);
+    closeStream(sid);
   }
-}
-
-async function refreshSessions(selectId) {
-  try {
-    const sessions = await rpc('session.list', {});
-    sessionPick.innerHTML = '';
-    const optNew = document.createElement('option');
-    optNew.value = '__new__'; optNew.textContent = '— new session —';
-    sessionPick.appendChild(optNew);
-    for (const s of (sessions.sessions || []).slice(0, 50)) {
-      const o = document.createElement('option');
-      o.value = s.id;
-      o.textContent = s.id.slice(0, 16) + '  ' + (s.firstTask || '').slice(0, 44);
-      sessionPick.appendChild(o);
-    }
-    if (selectId) sessionPick.value = selectId;
-  } catch {}
-}
-
-async function setCurrent(id) {
-  sessionId = id;
-  await refreshSessions(id); // keep the dropdown in sync with reality
-  hdr.textContent = hdrBase + ' · session ' + id.slice(0, 13);
 }
 
 async function switchSession(id) {
-  if (!id || id === sessionId) return;
-  log.innerHTML = '';
-  closeStream();
-  try {
-    const res = await rpc('session.resume', {sessionId: id});
-    await setCurrent(res.sessionId);
-    renderSnapshot(res.snapshot);
-    row('▸', 'resumed session ' + sessionId, 'dim');
-    banner.style.display = 'none';
-  } catch (e) {
-    row('▸', 'resume failed: ' + e.message, 'err');
+  if (!id) return;
+  if (!views[id]) {
+    try {
+      const res = await rpc('session.resume', {sessionId: id});
+      viewOf(id);
+      activeSid = id;
+      renderSnapshot(res.snapshot, id);
+      row('▸', 'resumed session ' + id, 'dim', id);
+    } catch (e) {
+      row('▸', 'resume failed: ' + e.message, 'err');
+      return;
+    }
   }
+  activeSid = id;
+  for (const [sid, v] of Object.entries(views)) v.el.className = 'logview' + (sid === id ? ' active' : '');
+  renderTabs();
+  hdr.textContent = hdrBase + ' · session ' + id.slice(0, 8);
+  banner.style.display = 'none';
 }
 
-sessionPick.onchange = () => {
-  const v = sessionPick.value;
-  if (v === '__new__') { newSession(); }
-  else { switchSession(v); }
-};
 newBtn.onclick = () => newSession();
 
 async function newSession() {
   try {
     const res = await rpc('session.new', {});
-    log.innerHTML = '';
-    closeStream();
-    await setCurrent(res.sessionId);
-    row('▸', 'new session ' + sessionId, 'dim');
-    banner.style.display = 'none';
+    viewOf(res.sessionId);
+    await switchSession(res.sessionId);
+    row('▸', 'new session ' + res.sessionId, 'dim', res.sessionId);
   } catch (e) { row('▸', e.message, 'err'); }
 }
 boot();
@@ -285,25 +312,26 @@ form.onsubmit = async ev => {
   const text = input.value.trim();
   if (!text) return;
   input.value = '';
-  inputHistory.push(text);
-  if (inputHistory.length > 100) inputHistory.shift();
-  historyPos = -1;
-  row('    you', text);
+  const v = viewOf(activeSid);
+  v.inputHistory.push(text);
+  if (v.inputHistory.length > 100) v.inputHistory.shift();
+  v.historyPos = -1;
+  row('    you', text, '', activeSid);
   try {
-    if (!sessionId) await newSession(); // defensive: never submit without a session
-    await rpc('turn.submit', {sessionId, text, idempotencyKey: 'gui-' + Date.now() + '-' + Math.random().toString(36).slice(2)});
+    await rpc('turn.submit', {sessionId: activeSid, text, idempotencyKey: 'gui-' + Date.now() + '-' + Math.random().toString(36).slice(2)});
   } catch (e) { row('▸', e.message, 'err'); }
 };
 
 input.addEventListener('keydown', ev => {
-  if (ev.key === 'ArrowUp' && inputHistory.length) {
+  const v = viewOf(activeSid);
+  if (ev.key === 'ArrowUp' && v.inputHistory.length) {
     ev.preventDefault();
-    historyPos = Math.min(historyPos + 1, inputHistory.length - 1);
-    input.value = inputHistory[inputHistory.length - 1 - historyPos];
-  } else if (ev.key === 'ArrowDown' && historyPos >= 0) {
+    v.historyPos = Math.min(v.historyPos + 1, v.inputHistory.length - 1);
+    input.value = v.inputHistory[v.inputHistory.length - 1 - v.historyPos];
+  } else if (ev.key === 'ArrowDown' && v.historyPos >= 0) {
     ev.preventDefault();
-    historyPos--;
-    input.value = historyPos < 0 ? '' : inputHistory[inputHistory.length - 1 - historyPos];
+    v.historyPos--;
+    input.value = v.historyPos < 0 ? '' : v.inputHistory[v.inputHistory.length - 1 - v.historyPos];
   }
 });
 </script>

@@ -5,6 +5,15 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Multi-session serve + HTTP auth** — `omni serve` now keeps any number of
+  sessions open at once (per-session turn state and approvals; turns on
+  different sessions run concurrently, engine listeners are per-turn, every
+  notification is session-tagged `sessionId`); the web GUI gets **session
+  tabs** (+ opens another session, per-tab history and input recall);
+  `omni serve --http` now **requires a token** (printed at startup,
+  persisted under `.omni/http-token`; first open with `?token=…` sets a
+  cookie, CLI clients use the `X-Omni-Token` header; wrong/missing → 401
+  with guidance).
 - **Async pre-compaction** — when the context estimate crosses ~80% of the
   keep budget, a background summarization of the evictable prefix starts
   (never blocking the turn); the next real eviction uses the cached summary

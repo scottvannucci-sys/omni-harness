@@ -34,7 +34,7 @@ type preCompactState struct {
 
 // maybePreCompact kicks off background summarization when the estimate
 // crosses the watermark. Safe to call every step; never blocks.
-func (e *Engine) maybePreCompact(ctx stdctx.Context, sess *session.Session, budget int) {
+func (e *Engine) maybePreCompact(ctx stdctx.Context, l Listener, sess *session.Session, budget int) {
 	if e.summarizer == nil || e.windowTokens <= 0 || budget <= 0 {
 		return
 	}
@@ -65,7 +65,6 @@ func (e *Engine) maybePreCompact(ctx stdctx.Context, sess *session.Session, budg
 
 	summarizer := e.summarizer
 	prev := extractPrevSummaryFrom(sess.Messages)
-	listener := e.L
 	go func() {
 		materializer := func(i int) (string, error) {
 			if i < 0 || i >= len(snapshot) {
@@ -81,8 +80,8 @@ func (e *Engine) maybePreCompact(ctx stdctx.Context, sess *session.Session, budg
 			e.pc.summary = strings.TrimSpace(text)
 		}
 		e.pc.mu.Unlock()
-		if ok && listener != nil {
-			listener.PreCompacted(len(snapshot))
+		if ok && l != nil {
+			l.PreCompacted(len(snapshot))
 		}
 	}()
 }

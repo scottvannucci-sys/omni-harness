@@ -52,9 +52,9 @@ func testServeHandler(t *testing.T, steps []provider.FakeStep) (*serveHandler, *
 	}
 	eng.Provider = &provider.Fake{Steps: steps}
 	eng.SetContextWindow(32000, 100)
-	h := &serveHandler{cfg: c, engine: eng}
+	h := &serveHandler{cfg: c, engine: eng, open: map[string]*serveSession{}}
 	h.info = ipc.InitializeResult{Protocol: ipc.ProtocolVersion, Server: "test", Model: "fake"}
-	h.engine.L = serveListener{h}
+	h.engine.L = serveListener{h: h, sid: "test"}
 	em := &recordingEmitter{}
 	h.Attach(em)
 	return h, em
@@ -100,7 +100,6 @@ func TestServeHandlerSubmitTurnEmitsUsageOverHandler(t *testing.T) {
 		{Deltas: []provider.FakeDelta{{Text: "hi"}}, Usage: &provider.Usage{InputTokens: 10, OutputTokens: 5}},
 	})
 	sess := mustSession(t, h)
-	h.sess = sess
 
 	rpcErr := h.SubmitTurn(ipc.TurnSubmitParams{SessionID: sess.ID, Text: "go", IdempotencyKey: "k1"})
 	if rpcErr != nil {
@@ -123,6 +122,9 @@ func mustSession(t *testing.T, h *serveHandler) *session.Session {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
+	h.mu.Lock()
+	h.open[s.ID] = &serveSession{sess: s}
+	h.mu.Unlock()
 	return s
 }
 

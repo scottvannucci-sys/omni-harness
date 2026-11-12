@@ -54,7 +54,7 @@ func (u *usageState) observe(ctxTokens, window, outTokens int, durationMS int64)
 func (e *Engine) LastUsage() UsageInfo { return e.usage.last }
 
 // observeStep is called from Run when a model step completes with usage.
-func (e *Engine) observeStep(system string, toolDefs []provider.ToolDef, msgs []provider.Message, meta *provider.Meta, stepStart time.Time) {
+func (e *Engine) observeStep(l Listener, system string, toolDefs []provider.ToolDef, msgs []provider.Message, meta *provider.Meta, stepStart time.Time) {
 	if meta == nil {
 		return
 	}
@@ -64,8 +64,8 @@ func (e *Engine) observeStep(system string, toolDefs []provider.ToolDef, msgs []
 		meta.OutputTokens,
 		time.Since(stepStart).Milliseconds(),
 	)
-	if e.L != nil {
-		e.L.Usage(info)
+	if l != nil {
+		l.Usage(info)
 	}
 }
 

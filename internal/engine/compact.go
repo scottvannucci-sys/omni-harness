@@ -147,7 +147,7 @@ func (e *Engine) calibration() *calibrator {
 // messages are appended to the session transcript as first-class records.
 // The budget accounts for fixed wire overhead — system prompt and tool
 // definitions — which otherwise makes the estimate silently optimistic.
-func (e *Engine) compactHistory(ctx stdctx.Context, sess *session.Session, system string, toolDefs []provider.ToolDef) ([]provider.Message, error) {
+func (e *Engine) compactHistory(ctx stdctx.Context, l Listener, sess *session.Session, system string, toolDefs []provider.ToolDef) ([]provider.Message, error) {
 	if e.windowTokens <= 0 {
 		return sess.Messages, nil
 	}
@@ -163,7 +163,7 @@ func (e *Engine) compactHistory(ctx stdctx.Context, sess *session.Session, syste
 	total := e.calibration().estimate(ratio, hcontext.MessagesTokens(sess.Messages)+fixed)
 	if total <= budget {
 		// under budget: still arm pre-compaction if we're approaching it
-		e.maybePreCompact(ctx, sess, budget)
+		e.maybePreCompact(ctx, l, sess, budget)
 		return sess.Messages, nil
 	}
 
@@ -172,8 +172,8 @@ func (e *Engine) compactHistory(ctx stdctx.Context, sess *session.Session, syste
 		kept, cerr := hcontext.CompactWithSummary(ctx, sess.Messages, budget, e.messageEstimator, cached)
 		if cerr == nil && len(kept) < len(sess.Messages) {
 			evicted := len(sess.Messages) - len(kept)
-			if e.L != nil {
-				e.L.Compacted(evicted, len(kept))
+			if l != nil {
+				l.Compacted(evicted, len(kept))
 			}
 			return kept, nil
 		}
@@ -210,8 +210,8 @@ func (e *Engine) compactHistory(ctx stdctx.Context, sess *session.Session, syste
 			return nil, fmt.Errorf("session write failed: %v", err)
 		}
 	}
-	if e.L != nil {
-		e.L.Compacted(evictedCount, len(kept))
+	if l != nil {
+		l.Compacted(evictedCount, len(kept))
 	}
 	return kept, nil
 }

@@ -67,7 +67,7 @@ func TestPreCompactTriggersAndCacheReused(t *testing.T) {
 	var triggered bool
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := eng.compactHistory(stdctx.Background(), sess, "sys", nil); err != nil {
+		if _, err := eng.compactHistory(stdctx.Background(), nil, sess, "sys", nil); err != nil {
 			t.Fatal(err)
 		}
 		s.mu.Lock()
@@ -101,7 +101,7 @@ func TestPreCompactTriggersAndCacheReused(t *testing.T) {
 	before := s.calls
 	s.mu.Unlock()
 	bigHistory(t, sess, 6)
-	kept, err := eng.compactHistory(stdctx.Background(), sess, "sys", nil)
+	kept, err := eng.compactHistory(stdctx.Background(), nil, sess, "sys", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestPreCompactStaleCacheDiscarded(t *testing.T) {
 	// trigger pre-compaction
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := eng.compactHistory(stdctx.Background(), sess, "sys", nil); err != nil {
+		if _, err := eng.compactHistory(stdctx.Background(), nil, sess, "sys", nil); err != nil {
 			t.Fatal(err)
 		}
 		s.mu.Lock()
@@ -169,7 +169,7 @@ func TestPreCompactStaleCacheDiscarded(t *testing.T) {
 	s.mu.Lock()
 	before := s.calls
 	s.mu.Unlock()
-	kept, err := eng.compactHistory(stdctx.Background(), sess, "sys", nil)
+	kept, err := eng.compactHistory(stdctx.Background(), nil, sess, "sys", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestPreCompactSkipsWithoutSummarizer(t *testing.T) {
 	eng.SetContextWindow(1200, 10)
 	bigHistory(t, sess, 10)
 	// must not panic or block without a summarizer
-	if _, err := eng.compactHistory(stdctx.Background(), sess, "sys", nil); err != nil {
+	if _, err := eng.compactHistory(stdctx.Background(), nil, sess, "sys", nil); err != nil {
 		t.Fatal(err)
 	}
 	eng.pc.mu.Lock()

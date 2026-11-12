@@ -66,7 +66,8 @@ type TurnInterruptResult struct {
 }
 
 type ApprovalRespondParams struct {
-	Decision string `json:"decision"`
+	Decision  string `json:"decision"`
+	SessionID string `json:"sessionId,omitempty"` // multi-session: which approval to answer
 }
 
 type ApprovalRespondResult struct {
@@ -93,13 +94,14 @@ type Snapshot struct {
 	TotalOut  int               `json:"totalOut"`
 }
 
-// TurnOutcome closes one turn; Reason is done|interrupted|error|max_steps.
+// TurnOutcome closes one turn; Reason is done|interrupted|error|max_steps|budget.
 type TurnOutcome struct {
 	Reason     string `json:"reason"`
 	Error      string `json:"error,omitempty"`
 	TokensIn   int    `json:"tokensIn,omitempty"`
 	TokensOut  int    `json:"tokensOut,omitempty"`
 	DurationMS int64  `json:"durationMs,omitempty"`
+	SessionID  string `json:"sessionId,omitempty"` // multi-session servers tag every outcome
 }
 
 // Emitter is a connection-bound notification writer. The handler stores
@@ -292,6 +294,20 @@ func (s *Server) dispatch(req *Request) {
 			}
 		}()
 	case MethodTurnInterrupt:
+		// optional sessionId: multi-session servers cancel just that turn
+		var p struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		if p.SessionID != "" {
+			if hs, ok := s.h.(interface {
+				InterruptSession(string) (bool, *RPCError)
+			}); ok {
+				res, rpcErr := hs.InterruptSession(p.SessionID)
+				respond(res, rpcErr)
+				return
+			}
+		}
 		res, rpcErr := s.h.Interrupt()
 		respond(res, rpcErr)
 	case MethodApprovalRespond:
@@ -305,6 +321,15 @@ func (s *Server) dispatch(req *Request) {
 		default:
 			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "unknown decision: " + p.Decision})
 			return
+		}
+		if p.SessionID != "" {
+			if hs, ok := s.h.(interface {
+				ApprovalRespondSession(string, string) (bool, *RPCError)
+			}); ok {
+				res, rpcErr := hs.ApprovalRespondSession(p.SessionID, p.Decision)
+				respond(res, rpcErr)
+				return
+			}
 		}
 		res, rpcErr := s.h.ApprovalRespond(p.Decision)
 		respond(res, rpcErr)

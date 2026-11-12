@@ -119,6 +119,13 @@ func (e *Engine) SkillStore() *tools.SkillStore { return e.skillStore }
 // Run executes one user turn to completion. Every message the model will
 // ever see is appended to the session exactly once, in order.
 func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string) error {
+	return e.RunWithListener(e.L, ctx, sess, userText)
+}
+
+// RunWithListener is Run with an explicit listener — multi-session servers
+// run concurrent turns, each with its own listener (engine.L is just the
+// default). The listener is turn-local: never mutate e.L mid-run.
+func (e *Engine) RunWithListener(l Listener, ctx stdctx.Context, sess *session.Session, userText string) error {
 	e.Cfg.defaults()
 
 	if err := sess.Append(provider.Message{Role: provider.RoleUser, Content: userText}); err != nil {
@@ -138,7 +145,7 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 		if e.Cfg.MaxTurnTokens > 0 && turnOut >= e.Cfg.MaxTurnTokens {
 			return fmt.Errorf("%w: %d of %d tokens used", ErrTurnBudget, turnOut, e.Cfg.MaxTurnTokens)
 		}
-		kept, cerr := e.compactHistory(ctx, sess, system, toolNames)
+		kept, cerr := e.compactHistory(ctx, l, sess, system, toolNames)
 		if cerr != nil {
 			return cerr
 		}
@@ -150,7 +157,7 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 			return err // adapter errors are already in the guidance register
 		}
 
-		assistant, err := e.consume(ctx, stream, msgs)
+		assistant, err := e.consume(ctx, l, stream, msgs)
 		if err != nil || ctx.Err() != nil {
 			// Preserve any partial output before surfacing the failure.
 			if assistant.Content != "" || len(assistant.ToolCalls) > 0 {
@@ -166,7 +173,7 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 			return fmt.Errorf("session write failed")
 		}
 		turnOut += assistant.Meta.OutputTokens
-		e.observeStep(system, toolNames, msgs, assistant.Meta, stepStart)
+		e.observeStep(l, system, toolNames, msgs, assistant.Meta, stepStart)
 
 		if len(assistant.ToolCalls) == 0 {
 			return nil // final answer
@@ -175,7 +182,7 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 		// v0.0: dispatch sequentially — result order matches call order by
 		// construction. Parallel dispatch with ordered appends lands in v0.1.
 		for _, call := range assistant.ToolCalls {
-			if err := e.execCall(ctx, sess, call); err != nil {
+			if err := e.execCall(ctx, l, sess, call); err != nil {
 				return err
 			}
 			if ctx.Err() != nil {
@@ -191,7 +198,7 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 // While streaming, an approximate in-flight guard (chars/4 ≈ tokens) aborts
 // a runaway response mid-generation when MaxTurnTokens is set — the loop-
 // level exact check alone can't stop a single oversized step.
-func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event, sent []provider.Message) (provider.Message, error) {
+func (e *Engine) consume(ctx stdctx.Context, l Listener, stream <-chan provider.Event, sent []provider.Message) (provider.Message, error) {
 	var (
 		content   string
 		reasoning string
@@ -210,13 +217,13 @@ func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event, sent 
 				msg.Content = content
 				return msg, fmt.Errorf("%w: response exceeded ~%d tokens while streaming (partial text kept)", ErrTurnBudget, e.Cfg.MaxTurnTokens)
 			}
-			if e.L != nil {
-				e.L.Delta(ev.Text)
+			if l != nil {
+				l.Delta(ev.Text)
 			}
 		case provider.EventReasoning:
 			reasoning += ev.Text
-			if e.L != nil {
-				e.L.Reasoning(ev.Text)
+			if l != nil {
+				l.Reasoning(ev.Text)
 			}
 		case provider.EventDone:
 			msg.Content = content
@@ -248,14 +255,14 @@ func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event, sent 
 // safety gate may replace execution with a guidance denial (deny-list,
 // declined approval, headless default-deny); the transcript always records
 // the outcome the model sees.
-func (e *Engine) execCall(ctx stdctx.Context, sess *session.Session, call provider.ToolCall) error {
+func (e *Engine) execCall(ctx stdctx.Context, l Listener, sess *session.Session, call provider.ToolCall) error {
 	if call.ID == "" {
 		call.ID = fmt.Sprintf("call_%d", time.Now().UnixNano())
 	}
 
-	if guidance, blocked := e.policyGate(ctx, call); blocked {
-		if e.L != nil {
-			e.L.ToolResult(call, guidance, 0)
+	if guidance, blocked := e.policyGate(ctx, l, sess, call); blocked {
+		if l != nil {
+			l.ToolResult(call, guidance, 0)
 		}
 		return sess.Append(provider.Message{
 			Role:       provider.RoleTool,
@@ -266,13 +273,13 @@ func (e *Engine) execCall(ctx stdctx.Context, sess *session.Session, call provid
 		})
 	}
 
-	if e.L != nil {
-		e.L.ToolStart(call)
+	if l != nil {
+		l.ToolStart(call)
 	}
 	// file-modifying tools show what will change, before it happens (v1.1)
 	if editReviewTools[call.Name] {
-		if path, diff, ok := tools.PreviewFor(call.Name, call.Args, e.Tools.Env()); ok && e.L != nil {
-			e.L.Preview(path, diff)
+		if path, diff, ok := tools.PreviewFor(call.Name, call.Args, e.Tools.Env()); ok && l != nil {
+			l.Preview(path, diff)
 		}
 	}
 	start := time.Now()
@@ -284,8 +291,8 @@ func (e *Engine) execCall(ctx stdctx.Context, sess *session.Session, call provid
 	if err != nil {
 		out = "Error: " + err.Error() // guidance register, per spec §4
 	}
-	if e.L != nil {
-		e.L.ToolResult(call, out, dur)
+	if l != nil {
+		l.ToolResult(call, out, dur)
 	}
 
 	meta := &provider.Meta{At: time.Now(), DurationMS: dur, Truncated: truncated}

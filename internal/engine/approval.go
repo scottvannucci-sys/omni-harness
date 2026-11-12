@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"omni-harness/internal/provider"
+	"omni-harness/internal/session"
 	"omni-harness/internal/tools"
 )
 
@@ -28,10 +29,11 @@ const (
 
 // ApprovalRequest describes the action awaiting a decision.
 type ApprovalRequest struct {
-	Tool    string
-	Summary string // one-line args preview
-	Path    string `json:",omitempty"` // file-modifying tools: target path
-	Diff    string `json:",omitempty"` // file-modifying tools: what will change
+	Tool      string
+	Summary   string // one-line args preview
+	Path      string `json:",omitempty"` // file-modifying tools: target path
+	Diff      string `json:",omitempty"` // file-modifying tools: what will change
+	SessionID string `json:",omitempty"` // multi-session servers: which session asked
 }
 
 // Approver suspends the turn and returns a human decision. Implementations
@@ -67,7 +69,7 @@ var editReviewTools = map[string]bool{"write_file": true, "edit_file": true}
 // policyGate decides whether a call may proceed. When the second return is
 // true, the first value is the guidance text to record as the tool result
 // (denied / refused) and the tool must not execute.
-func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string, bool) {
+func (e *Engine) policyGate(ctx stdctx.Context, l Listener, sess *session.Session, call provider.ToolCall) (string, bool) {
 	tool, ok := e.Tools.Get(call.Name)
 	if !ok {
 		return "", false // unknown-tool guidance handled by dispatch
@@ -111,10 +113,10 @@ func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string,
 	}
 
 	// 5. ask the human (turn suspends here)
-	if e.L != nil {
-		e.L.ApprovalRequested(call.Name, argSummary(call))
+	if l != nil {
+		l.ApprovalRequested(call.Name, argSummary(call))
 	}
-	req := ApprovalRequest{Tool: call.Name, Summary: argSummary(call)}
+	req := ApprovalRequest{Tool: call.Name, Summary: argSummary(call), SessionID: sess.ID}
 	if e.editReviewApplies(call.Name) {
 		if path, diff, ok := tools.PreviewFor(call.Name, call.Args, e.Tools.Env()); ok {
 			req.Path, req.Diff = path, diff

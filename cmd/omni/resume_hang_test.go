@@ -2,7 +2,8 @@ package main
 
 // Regression tests for the GUI resume hang: SessionResume must return
 // promptly even for a session file that a killed process left with a torn
-// (partial) final line — and Load must skip torn lines, not wedge.
+// (partial) final line — and Load must skip torn lines, not wedge. Updated
+// for the multi-session handler (v1.1): sessions live in h.open.
 
 import (
 	stdctx "context"
@@ -27,20 +28,30 @@ func newTestServeHandlerWithDir(t *testing.T) *serveHandler {
 		t.Fatal(err)
 	}
 	eng.Provider = &provider.Fake{}
-	h := &serveHandler{cfg: c, engine: eng}
+	h := &serveHandler{cfg: c, engine: eng, open: map[string]*serveSession{}}
 	h.info = ipc.InitializeResult{Protocol: ipc.ProtocolVersion, Server: "test", Model: "fake"}
-	h.engine.L = serveListener{h}
 	return h
 }
 
-func TestSessionResumeTornLastLine(t *testing.T) {
-	h := newTestServeHandlerWithDir(t)
-	t.Cleanup(func() { closeHandlerSession(t, h) })
+// openTestSession registers a created session with the handler (the
+// multi-session equivalent of the old single h.sess field).
+func openTestSession(t *testing.T, h *serveHandler) *session.Session {
+	t.Helper()
 	sess, err := session.Create(h.cfg.sessionsDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { sess.Close() }) // the created file's handle must be released for TempDir cleanup
+	t.Cleanup(func() { sess.Close() })
+	h.mu.Lock()
+	h.open[sess.ID] = &serveSession{sess: sess}
+	h.mu.Unlock()
+	return sess
+}
+
+func TestSessionResumeTornLastLine(t *testing.T) {
+	h := newTestServeHandlerWithDir(t)
+	t.Cleanup(func() { closeHandlerSessions(t, h) })
+	sess := openTestSession(t, h)
 	id := sess.ID
 	if err := sess.Append(mustUserMsg("remember BANANA-ROPE")); err != nil {
 		t.Fatal(err)
@@ -68,45 +79,73 @@ func TestSessionResumeTornLastLine(t *testing.T) {
 	}
 	// the torn line must be skipped, the intact message kept
 	h.mu.Lock()
-	n := len(h.sess.Messages)
+	st := h.open[id]
+	n := 0
+	if st != nil {
+		n = len(st.sess.Messages)
+	}
 	h.mu.Unlock()
 	if n != 1 {
 		t.Fatalf("resumed messages = %d, want 1 (torn line skipped, real message kept)", n)
 	}
 }
 
-// closeHandlerSession releases the handler's session file so Windows can
+// closeHandlerSessions releases every open session file so Windows can
 // delete the test TempDir.
-func closeHandlerSession(t *testing.T, h *serveHandler) {
+func closeHandlerSessions(t *testing.T, h *serveHandler) {
 	t.Helper()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.sess != nil {
-		h.sess.Close()
-		h.sess = nil
+	for _, st := range h.open {
+		if st.sess != nil {
+			st.sess.Close()
+		}
 	}
+	h.open = map[string]*serveSession{}
 }
 
 func TestSessionResumeWhileTurnRunning(t *testing.T) {
-	// resume of the CURRENT session must return while a turn is running
-	// (the old "reconnect" path); nothing may deadlock
-	h, _ := testServeHandlerWithTurn(t)
+	// resume of a session whose turn is running must return promptly
+	// (reconnect path); nothing may deadlock
+	h := newTestServeHandlerWithDir(t)
 	t.Cleanup(func() {
-		h.mu.Lock()
-		if h.activeCancel != nil {
-			h.activeCancel()
-		}
-		h.mu.Unlock()
-		closeHandlerSession(t, h)
+		h.Interrupt()
+		closeHandlerSessions(t, h)
 	})
+	h.engine.Provider = &neverEndingProvider{}
+	sess := openTestSession(t, h)
+	em := &recordingEmitter{}
+	h.Attach(em)
 
 	done := make(chan error, 1)
 	go func() {
-		_, rpcErr := h.SessionResume(h.sess.ID, nil)
+		rpcErr := h.SubmitTurn(ipc.TurnSubmitParams{SessionID: sess.ID, Text: "go", IdempotencyKey: "k1"})
 		done <- rpcErrOr(rpcErr)
 	}()
+	// wait until the turn reports running
+	deadline := time.After(5 * time.Second)
+	for {
+		h.mu.Lock()
+		st := h.open[sess.ID]
+		running := st != nil && st.activeRunning
+		h.mu.Unlock()
+		if running {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("turn never started")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	resumed := make(chan error, 1)
+	go func() {
+		_, rpcErr := h.SessionResume(sess.ID, nil)
+		resumed <- rpcErrOr(rpcErr)
+	}()
 	select {
-	case err := <-done:
+	case err := <-resumed:
 		if err != nil {
 			t.Fatalf("resume during turn errored: %v", err)
 		}
@@ -115,14 +154,101 @@ func TestSessionResumeWhileTurnRunning(t *testing.T) {
 	}
 }
 
+func TestMultiSessionConcurrentTurns(t *testing.T) {
+	// the headline capability: two sessions turn at the same time
+	h := newTestServeHandlerWithDir(t)
+	t.Cleanup(func() {
+		h.Interrupt()
+		closeHandlerSessions(t, h)
+	})
+	// a provider whose stream ends only when the context is canceled: both
+	// turns stay running until we cancel one of them
+	h.engine.Provider = &neverEndingProvider{}
+	s1 := openTestSession(t, h)
+	s2 := openTestSession(t, h)
+	em := &recordingEmitter{}
+	h.Attach(em)
+
+	errs := make(chan error, 2)
+	for _, s := range []*session.Session{s1, s2} {
+		go func(s *session.Session) {
+			errs <- rpcErrOr(h.SubmitTurn(ipc.TurnSubmitParams{SessionID: s.ID, Text: "go", IdempotencyKey: "k-" + s.ID}))
+		}(s)
+	}
+	// both must be running simultaneously
+	deadline := time.After(5 * time.Second)
+	for {
+		h.mu.Lock()
+		r1 := h.open[s1.ID] != nil && h.open[s1.ID].activeRunning
+		r2 := h.open[s2.ID] != nil && h.open[s2.ID].activeRunning
+		h.mu.Unlock()
+		if r1 && r2 {
+			break
+		}
+		select {
+		case err := <-errs:
+			t.Fatalf("a turn ended early: %v", err)
+		case <-deadline:
+			t.Fatal("turns never both started")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	// same-session double submit must reject fast
+	done := make(chan error, 1)
+	go func() {
+		rpcErr := h.SubmitTurn(ipc.TurnSubmitParams{SessionID: s1.ID, Text: "again", IdempotencyKey: "k2"})
+		done <- rpcErrOr(rpcErr)
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("same-session double submit must be rejected")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SubmitTurn HUNG on a same-session double submit")
+	}
+	// Interrupt() without an id cancels every running turn
+	if ok, _ := h.Interrupt(); !ok {
+		t.Fatal("Interrupt must report a canceled turn")
+	}
+}
+
 func TestSubmitTurnSecondCallRejectsFast(t *testing.T) {
-	// the second submit while a turn runs must be rejected immediately
-	h, _ := testServeHandlerWithTurn(t)
+	h := newTestServeHandlerWithDir(t)
+	t.Cleanup(func() {
+		h.Interrupt()
+		closeHandlerSessions(t, h)
+	})
+	h.engine.Provider = &neverEndingProvider{}
+	sess := openTestSession(t, h)
+	em := &recordingEmitter{}
+	h.Attach(em)
+
+	go func() {
+		_ = h.SubmitTurn(ipc.TurnSubmitParams{
+			SessionID: sess.ID, Text: "go", IdempotencyKey: "k1",
+		})
+	}()
+	deadline := time.After(5 * time.Second)
+	for {
+		h.mu.Lock()
+		st := h.open[sess.ID]
+		running := st != nil && st.activeRunning
+		h.mu.Unlock()
+		if running {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("turn never started")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 
 	done := make(chan error, 1)
 	go func() {
 		rpcErr := h.SubmitTurn(ipc.TurnSubmitParams{
-			SessionID: h.sess.ID, Text: "second", IdempotencyKey: "k2",
+			SessionID: sess.ID, Text: "second", IdempotencyKey: "k2",
 		})
 		done <- rpcErrOr(rpcErr)
 	}()
@@ -134,41 +260,6 @@ func TestSubmitTurnSecondCallRejectsFast(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("SubmitTurn HUNG while a turn was running")
 	}
-}
-
-// testServeHandlerWithTurn starts a real (fake-provider) turn that blocks
-// forever, like a wedged model stream.
-func testServeHandlerWithTurn(t *testing.T) (*serveHandler, *recordingEmitter) {
-	t.Helper()
-	h := newTestServeHandlerWithDir(t)
-	// a provider whose stream never finishes
-	h.engine.Provider = &neverEndingProvider{}
-	sess := mustSession(t, h)
-	h.sess = sess
-	em := &recordingEmitter{}
-	h.Attach(em)
-
-	go func() {
-		_ = h.SubmitTurn(ipc.TurnSubmitParams{
-			SessionID: sess.ID, Text: "go", IdempotencyKey: "k1",
-		})
-	}()
-	// wait until the turn reports running
-	deadline := time.After(5 * time.Second)
-	for {
-		h.mu.Lock()
-		running := h.activeRunning
-		h.mu.Unlock()
-		if running {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("turn never started")
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	return h, em
 }
 
 // neverEndingProvider returns a stream that yields nothing and never closes
