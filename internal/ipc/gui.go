@@ -13,7 +13,9 @@ const indexHTML = `<!doctype html>
   :root { --bg:#141416; --fg:#d7d7db; --dim:#6a6a72; --ok:#7ec699; --warn:#e5c07b; --err:#e06c75; --accent:#61afef; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 ui-monospace,Consolas,monospace; display:flex; flex-direction:column; height:100vh; }
-  header { padding:8px 14px; border-bottom:1px solid #26262b; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  header { padding:8px 14px; border-bottom:1px solid #26262b; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:flex; gap:10px; align-items:center; }
+header #hdr { flex:1; overflow:hidden; text-overflow:ellipsis; }
+header select, header button { background:#1e1e22; color:var(--fg); border:1px solid #33333a; font:12px ui-monospace,Consolas,monospace; padding:2px 6px; cursor:pointer; max-width:340px; }
   #log { flex:1; overflow-y:auto; padding:10px 14px; }
   .row { margin:2px 0; white-space:pre-wrap; word-break:break-word; }
   .pref { color:var(--dim); user-select:none; }
@@ -27,7 +29,11 @@ const indexHTML = `<!doctype html>
 </style>
 </head>
 <body>
-<header id="hdr">omni — connecting…</header>
+<header>
+  <span id="hdr">omni — connecting…</span>
+  <select id="sessionPick" title="pick a session"></select>
+  <button id="newBtn" title="start a new session">+ new</button>
+</header>
 <div id="log"></div>
 <div class="banner" id="approval">
   <span id="approvalText"></span>
@@ -39,8 +45,9 @@ const indexHTML = `<!doctype html>
 <script>
 const log = document.getElementById('log'), hdr = document.getElementById('hdr'),
       banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
-      form = document.getElementById('f'), input = document.getElementById('in');
-let sessionId = null, nextId = 1, pending = {};
+      form = document.getElementById('f'), input = document.getElementById('in'),
+      sessionPick = document.getElementById('sessionPick'), newBtn = document.getElementById('newBtn');
+let sessionId = null, nextId = 1, pending = {}, inputHistory = [], historyPos = -1;
 
 function row(prefix, text, cls) {
   const d = document.createElement('div'); d.className = 'row';
@@ -132,11 +139,71 @@ async function boot() {
     const init = await rpc('initialize', {protocol: 1, client: 'web-gui'});
     hdrBase = 'omni — ' + (init.model || '?') + ' @ ' + (init.baseUrl || '');
     hdr.textContent = hdrBase;
-    sessionId = (await rpc('session.new', {})).sessionId;
-    row('▸', 'session ' + sessionId + ' — type a task', 'dim');
+    await refreshSessions(null);
   } catch (e) {
     hdr.textContent = 'omni — ' + e.message;
   }
+}
+
+function renderSnapshot(snap) {
+  // replay a resumed session's history into the log
+  const msgs = (snap && snap.messages) || [];
+  for (const m of msgs) {
+    if (!m.content) continue;
+    const prefix = m.summary ? ' summary' : (m.role === 'user' ? '    you' : (m.role === 'assistant' ? '     omni' : '    tool'));
+    row(prefix, m.content.length > 2000 ? m.content.slice(0, 2000) + ' …' : m.content, m.summary ? 'dim' : '');
+    closeStream();
+  }
+}
+
+async function refreshSessions(selectId) {
+  try {
+    const sessions = await rpc('session.list', {});
+    sessionPick.innerHTML = '';
+    const optNew = document.createElement('option');
+    optNew.value = '__new__'; optNew.textContent = '— new session —';
+    sessionPick.appendChild(optNew);
+    for (const s of (sessions.sessions || []).slice(0, 50)) {
+      const o = document.createElement('option');
+      o.value = s.id;
+      o.textContent = s.id.slice(0, 16) + '  ' + (s.firstTask || '').slice(0, 44);
+      sessionPick.appendChild(o);
+    }
+    if (selectId) sessionPick.value = selectId;
+  } catch {}
+}
+
+async function switchSession(id) {
+  if (!id || id === sessionId) return;
+  log.innerHTML = '';
+  closeStream();
+  try {
+    const res = await rpc('session.resume', {sessionId: id});
+    sessionId = res.sessionId;
+    renderSnapshot(res.snapshot);
+    row('▸', 'resumed session ' + sessionId, 'dim');
+    banner.style.display = 'none';
+  } catch (e) {
+    row('▸', 'resume failed: ' + e.message, 'err');
+  }
+}
+
+sessionPick.onchange = () => {
+  const v = sessionPick.value;
+  if (v === '__new__') { newSession(); }
+  else { switchSession(v); }
+};
+newBtn.onclick = () => newSession();
+
+async function newSession() {
+  try {
+    const res = await rpc('session.new', {});
+    sessionId = res.sessionId;
+    log.innerHTML = '';
+    row('▸', 'new session ' + sessionId, 'dim');
+    await refreshSessions(sessionId);
+    banner.style.display = 'none';
+  } catch (e) { row('▸', e.message, 'err'); }
 }
 boot();
 
@@ -145,11 +212,26 @@ form.onsubmit = async ev => {
   const text = input.value.trim();
   if (!text) return;
   input.value = '';
+  inputHistory.push(text);
+  if (inputHistory.length > 100) inputHistory.shift();
+  historyPos = -1;
   row('    you', text);
   try {
     await rpc('turn.submit', {sessionId, text, idempotencyKey: 'gui-' + Date.now() + '-' + Math.random().toString(36).slice(2)});
   } catch (e) { row('▸', e.message, 'err'); }
 };
+
+input.addEventListener('keydown', ev => {
+  if (ev.key === 'ArrowUp' && inputHistory.length) {
+    ev.preventDefault();
+    historyPos = Math.min(historyPos + 1, inputHistory.length - 1);
+    input.value = inputHistory[inputHistory.length - 1 - historyPos];
+  } else if (ev.key === 'ArrowDown' && historyPos >= 0) {
+    ev.preventDefault();
+    historyPos--;
+    input.value = historyPos < 0 ? '' : inputHistory[inputHistory.length - 1 - historyPos];
+  }
+});
 </script>
 </body>
 </html>

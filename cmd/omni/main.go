@@ -140,6 +140,10 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 			eng.L.JobOutput(jobID, chunk)
 		}
 	})
+	// always-on instructions: workspace omni.md + user instructions.md
+	if instr, found := tools.LoadInstructions(workDir); found {
+		eng.SetInstructions(instr)
+	}
 	eng.SetContextWindow(discoverContextWindow(c), c.reserveOutput)
 	eng.SetSummarizer(engine.NewRawSummarizer(c.OpenAIConfig))
 

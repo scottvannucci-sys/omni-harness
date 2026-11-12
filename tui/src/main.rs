@@ -89,6 +89,9 @@ fn run_tui(
         v.get("snapshot").cloned().unwrap_or(v)
     });
     let mut app = App::new(client, session_id, snapshot, model.to_string());
+    let mut history: Vec<String> = Vec::new(); // submitted prompts, oldest first
+    let mut history_pos: usize = 0; // 0 = not browsing
+    let mut history_draft = String::new(); // in-progress input when Up was pressed
     app.push("▸", &format!("connected to {addr} — session {} ({})", app.session_id, model), true);
 
     loop {
@@ -113,6 +116,26 @@ fn run_tui(
                     }
                     (KeyCode::PageUp, _) => app.page_up(),
                     (KeyCode::PageDown, _) => app.page_down(),
+                    (KeyCode::Up, _) => {
+                        // recall earlier prompts (when not mid-multiline)
+                        if !history.is_empty() {
+                            if history_pos == 0 {
+                                history_draft = app.input.clone();
+                            }
+                            history_pos = (history_pos + 1).min(history.len());
+                            app.input = history[history.len() - history_pos].clone();
+                        }
+                    }
+                    (KeyCode::Down, _) => {
+                        if history_pos > 0 {
+                            history_pos -= 1;
+                            app.input = if history_pos == 0 {
+                                history_draft.clone()
+                            } else {
+                                history[history.len() - history_pos].clone()
+                            };
+                        }
+                    }
                     // while an approval is pending, y/a/n answer it and
                     // everything else is ignored (Ctrl-C still interrupts)
                     _ if app.approval.is_some() => match k.code {
@@ -123,8 +146,19 @@ fn run_tui(
                     },
                     (KeyCode::Esc, _) => return Ok(()),
                     (KeyCode::Enter, _) => {
+                        let text = app.input.trim().to_string();
                         if let Err(e) = app.submit() {
                             app.push("▸", &format!("error: {e}"), true);
+                        } else if !text.is_empty() {
+                            // record only on successful submit; reset recall position
+                            if history.last().map(|h| h.as_str()) != Some(text.as_str()) {
+                                history.push(text);
+                            }
+                            if history.len() > 100 {
+                                history.remove(0);
+                            }
+                            history_pos = 0;
+                            history_draft.clear();
                         }
                     }
                     (KeyCode::Backspace, _) => {

@@ -88,7 +88,14 @@ type Engine struct {
 
 	// telemetry (v1.0); see usage.go
 	usage usageState
+
+	// always-on instructions (omni.md / user instructions.md, v1.1)
+	instructions string
 }
+
+// SetInstructions installs always-on system-prompt guidance (loaded by the
+// CLI from omni.md / ~/.omni-harness/instructions.md).
+func (e *Engine) SetInstructions(s string) { e.instructions = s }
 
 // SetSkillStore enables skills: the catalog joins the system prompt and a
 // load_skill tool is registered.
@@ -113,7 +120,7 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 	if e.skillStore != nil {
 		catalog = e.skillStore.CatalogLines()
 	}
-	system := hcontext.SystemPrompt(e.Tools.Env().WorkDir, names(toolNames), catalog)
+	system := hcontext.SystemPrompt(e.Tools.Env().WorkDir, names(toolNames), catalog, e.instructions)
 
 	for step := 0; step < e.Cfg.MaxSteps; step++ {
 		kept, cerr := e.compactHistory(ctx, sess, system, toolNames)

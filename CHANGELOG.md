@@ -5,6 +5,14 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Workspace instructions (`omni.md`)** — an `omni.md` in the workspace root plus
+  `~/.omni-harness/instructions.md` are automatically prepended to the system
+  prompt on every session (capped at 12k chars). Always-on guidance; no loading step.
+- **Multi-line chat input** — a trailing `\` continues the prompt on the next line.
+- **Input history** — chat: `/history` + `/h<N>` recall (tasks only; slash commands
+  are never recorded); TUI: ↑/↓ recall; GUI: ↑/↓ recall.
+- **GUI session picker** — a session dropdown (+ New button) in the GUI header;
+  switching replays the resumed session's snapshot into the transcript.
 - **`web_fetch` tool** (read-only, no approval) — HTTP GET of text/JSON pages,
   size-capped; the model no longer needs curl (and an approval) for web lookups.
 - **Built-in read-only command allow-list** (default on) — `dir`/`ls`,

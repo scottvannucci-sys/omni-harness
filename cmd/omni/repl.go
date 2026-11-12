@@ -39,6 +39,8 @@ func chatCmd(args []string) error {
 		workDir = "."
 	}
 	reader := bufio.NewReader(os.Stdin) // shared by the prompt loop and approvals
+	history := newInputHistory(100)     // Up-arrow recall
+
 	eng, err := newEngineFor(c, workDir, *steps)
 	if err != nil {
 		return err
@@ -84,9 +86,22 @@ func chatCmd(args []string) error {
 			return nil
 		}
 
+		// multi-line input: a trailing backslash continues on the next line
+		// (the backslash and newline are replaced by a real newline)
+		for strings.HasSuffix(line, "\\") {
+			line = line[:len(line)-1]
+			fmt.Print("  … ")
+			extra, rerr := reader.ReadString('\n')
+			if rerr != nil {
+				break
+			}
+			line += strings.TrimRight(extra, "\r\n")
+		}
+
 		if line == "" {
 			continue
 		}
+		// history records submitted TASKS only — never slash commands or recalls
 		if strings.HasPrefix(line, "/") {
 			switch {
 			case line == "/exit" || line == "/quit" || line == "/q":
@@ -94,6 +109,28 @@ func chatCmd(args []string) error {
 				return nil
 			case line == "/help":
 				printChatHelp()
+			case line == "/history":
+				for i := len(history.items) - 1; i >= 0 && i >= len(history.items)-10; i-- {
+					recall := i + 1
+					fmt.Printf("  /h%d  %.100s\n", recall, history.items[i])
+				}
+				if len(history.items) == 0 {
+					fmt.Println("  (no history yet)")
+				}
+			case strings.HasPrefix(line, "/h") || strings.HasPrefix(line, "/!"):
+				// /h2 or /!2 — recall the 2nd-most-recent prompt into the input
+				var n int
+				if _, err := fmt.Sscanf(strings.TrimPrefix(strings.TrimPrefix(line, "/h"), "/!"), "%d", &n); err != nil || n <= 0 {
+					fmt.Println("  usage: /h<recall-n> — see /history")
+					continue
+				}
+				if s, ok := history.recall(n); ok {
+					line = s
+					fmt.Printf("  recalled: %.100s\n", line)
+					history.add(line) // recalls re-enter history as tasks
+					submitTurn(sess, eng, line, *verbose, sigCh)
+					continue
+				}
 			case line == "/new":
 				sess.Close()
 				sess, err = session.Create(c.sessionsDir)
@@ -123,21 +160,27 @@ func chatCmd(args []string) error {
 			continue
 		}
 
-		eng.L = &cliListener{w: os.Stdout, verbose: *verbose}
-		runErr := runTurnInteractive(eng, sess, line, sigCh)
-		fmt.Println()
-		if u := eng.LastUsage(); u.TokPerSec > 0 {
-			fmt.Printf("▸ %s tok/s · ctx %s%s\n", formatRate(u.TokPerSec), formatTokens(u.ContextTokens), windowSuffix(u.WindowTokens))
-		}
-		switch {
-		case runErr == nil:
-		case errors.Is(runErr, engine.ErrInterrupted):
-			fmt.Println("⏹ interrupted — transcript kept, still in session " + sess.ID)
-		case errors.Is(runErr, engine.ErrMaxSteps):
-			fmt.Println("▸ step budget reached — ask a follow-up to continue")
-		default:
-			fmt.Println("▸ " + runErr.Error())
-		}
+		history.add(line)
+		submitTurn(sess, eng, line, *verbose, sigCh)
+	}
+}
+
+// submitTurn runs one interactive turn and prints the outcome lines.
+func submitTurn(sess *session.Session, eng *engine.Engine, line string, verbose bool, sigCh chan os.Signal) {
+	eng.L = &cliListener{w: os.Stdout, verbose: verbose}
+	runErr := runTurnInteractive(eng, sess, line, sigCh)
+	fmt.Println()
+	if u := eng.LastUsage(); u.TokPerSec > 0 {
+		fmt.Printf("▸ %s tok/s · ctx %s%s\n", formatRate(u.TokPerSec), formatTokens(u.ContextTokens), windowSuffix(u.WindowTokens))
+	}
+	switch {
+	case runErr == nil:
+	case errors.Is(runErr, engine.ErrInterrupted):
+		fmt.Println("⏹ interrupted — transcript kept, still in session " + sess.ID)
+	case errors.Is(runErr, engine.ErrMaxSteps):
+		fmt.Println("▸ step budget reached — ask a follow-up to continue")
+	default:
+		fmt.Println("▸ " + runErr.Error())
 	}
 }
 
@@ -201,6 +244,9 @@ func printChatHelp() {
   /new               start a fresh session
   /sessions          list saved sessions
   /resume <id>       switch to a saved session
+  /history           show recent prompts
+  /h<N>              recall and run the Nth-most-recent prompt
+  trailing \         continue the prompt on the next line (multi-line input)
   Ctrl-C             interrupt the current turn (history kept);
                      at the prompt, exits`)
 }

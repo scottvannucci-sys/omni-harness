@@ -11,14 +11,20 @@ import (
 	"omni-harness/internal/provider"
 )
 
-// SystemPrompt returns the v0.6 system prompt. It is prompt material: every
+// SystemPrompt returns the system prompt. It is prompt material: every
 // line teaches behavior, not policy bureaucracy. skillCatalog carries the
 // skill names+descriptions (cheap); full skill text loads only on demand.
-func SystemPrompt(workDir string, toolNames []string, skillCatalog []string) string {
+// instructions is the always-on workspace/user guidance (omni.md etc.).
+func SystemPrompt(workDir string, toolNames []string, skillCatalog []string, instructions string) string {
 	var b strings.Builder
 	b.WriteString("You are omni, a focused coding agent working directly on the user's machine.\n")
 	fmt.Fprintf(&b, "Working directory: %s\n", workDir)
 	fmt.Fprintf(&b, "Platform: %s. Current time: %s.\n", runtime.GOOS, time.Now().Format(time.RFC1123))
+	if instructions != "" {
+		b.WriteString("\n# Instructions from the user (always apply)\n\n")
+		b.WriteString(instructions)
+		b.WriteString("\n")
+	}
 	b.WriteString(`
 Rules of engagement:
 - You act through tools. Prefer the fewest tool calls that get the job done well.
