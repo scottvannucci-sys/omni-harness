@@ -32,7 +32,8 @@ type fileConfig struct {
 		ShowReasoning bool `json:"show_reasoning"`
 	} `json:"ui"`
 	Safety struct {
-		CommandDenyPatterns []string `json:"command_deny_patterns"`
+		CommandDenyPatterns  []string `json:"command_deny_patterns"`
+		CommandAllowPatterns []string `json:"command_allow_patterns"`
 	} `json:"safety"`
 	SessionsDir string `json:"sessions_dir"`
 }
@@ -47,6 +48,7 @@ type cfg struct {
 	contextWindow         int // 0 = auto-discover from the endpoint
 	reserveOutput         int // tokens kept for the model's reply when compacting
 	denyPatterns          []string
+	allowPatterns         []string
 	subagents             bool // task tool enabled (v0.6); default true
 }
 
@@ -113,6 +115,7 @@ func loadConfig() cfg {
 					c.reserveOutput = fc.Engine.ReserveOutput
 				}
 				c.denyPatterns = append(c.denyPatterns, fc.Safety.CommandDenyPatterns...)
+				c.allowPatterns = append(c.allowPatterns, fc.Safety.CommandAllowPatterns...)
 				if fc.Engine.Subagents != nil {
 					c.subagents = *fc.Engine.Subagents
 				}
@@ -171,6 +174,13 @@ func loadConfig() cfg {
 		for _, p := range strings.Split(v, ",") {
 			if p = strings.TrimSpace(p); p != "" {
 				c.denyPatterns = append(c.denyPatterns, p)
+			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_COMMAND_ALLOW_PATTERNS")); v != "" {
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				c.allowPatterns = append(c.allowPatterns, p)
 			}
 		}
 	}

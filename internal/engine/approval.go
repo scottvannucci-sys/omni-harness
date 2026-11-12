@@ -70,7 +70,7 @@ func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string,
 		return "", false // read-only / workspace-write tools self-police
 	}
 
-	// 1. deny-list is absolute (runs even with grants or auto-approve)
+	// 1. deny-list is absolute (runs even with grants, allows, or auto-approve)
 	if cmd := commandOf(call); cmd != "" {
 		if d := e.Tools.Env().DenyList(); d != nil {
 			if pat, hit := d.Match(cmd); hit {
@@ -79,17 +79,25 @@ func (e *Engine) policyGate(ctx stdctx.Context, call provider.ToolCall) (string,
 		}
 	}
 
-	// 2. session grants
+	// 2. allow-list: the user pre-approved these command shapes (v1.1) —
+	//    they run without the prompt in every mode, headless included
+	if cmd := commandOf(call); cmd != "" {
+		if a := e.Tools.Env().AllowList(); a != nil && a.Match(cmd) {
+			return "", false
+		}
+	}
+
+	// 3. session grants
 	if e.grants[call.Name] {
 		return "", false
 	}
 
-	// 3. headless default-deny
+	// 4. headless default-deny
 	if e.approver == nil {
 		return headlessDenial, true
 	}
 
-	// 4. ask the human (turn suspends here)
+	// 5. ask the human (turn suspends here)
 	if e.L != nil {
 		e.L.ApprovalRequested(call.Name, argSummary(call))
 	}

@@ -170,6 +170,39 @@ func (d *DenyList) Match(command string) (string, bool) {
 	return "", false
 }
 
+// ---- command allow-list (v1.1) ----
+
+// AllowList pre-approves command shapes so daily-use commands (tests, builds,
+// listings) run without the approval prompt. It NEVER overrides the
+// deny-list — deny is absolute (docs/specs/safety.md). Patterns are compiled
+// case-insensitively like the deny-list's user patterns.
+type AllowList struct {
+	patterns []*regexp.Regexp
+}
+
+// NewAllowList compiles user patterns; empty list = approve nothing.
+func NewAllowList(userPatterns []string) (*AllowList, error) {
+	a := &AllowList{}
+	for _, p := range userPatterns {
+		re, err := regexp.Compile("(?i)" + p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid command_allow_patterns entry %q: %v", p, err)
+		}
+		a.patterns = append(a.patterns, re)
+	}
+	return a, nil
+}
+
+// Match reports whether the command is pre-approved.
+func (a *AllowList) Match(command string) bool {
+	for _, re := range a.patterns {
+		if re.MatchString(command) {
+			return true
+		}
+	}
+	return false
+}
+
 // DenialGuidance is the guidance text for a deny-list stop — the model
 // should understand what happened and adapt, not retry the same call.
 func DenialGuidance(command, pattern string) string {

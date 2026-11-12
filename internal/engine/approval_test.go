@@ -84,6 +84,69 @@ func TestDenyListStopsDestructiveCommand(t *testing.T) {
 	}
 }
 
+func TestAllowListSkipsApproval(t *testing.T) {
+	// an allow-listed command runs headless WITHOUT an approver; a
+	// non-allowed command in the same session still default-denies
+	steps := []provider.FakeStep{
+		{ToolCalls: []provider.ToolCall{call("c1", "run_command", `{"command":"go test ./..."}`)}},
+		{ToolCalls: []provider.ToolCall{call("c2", "run_command", `{"command":"rm -rf build"}`)}},
+		textStep("done"),
+	}
+	reg := newToolRegistry(t)
+	dl, _ := tools.NewDenyList(nil)
+	al, _ := tools.NewAllowList([]string{`go (test|build|vet)`})
+	reg.Env().SetDenyList(dl)
+	reg.Env().SetAllowList(al)
+	eng, sess := newEngine(t, &provider.Fake{Steps: steps}, Config{})
+	eng.Tools = reg // no approver: headless
+
+	if err := eng.Run(stdctx.Background(), sess, "go"); err != nil {
+		t.Fatal(err)
+	}
+	var allowed, denied bool
+	for _, m := range sess.Messages {
+		if m.Role != provider.RoleTool {
+			continue
+		}
+		if strings.Contains(m.Content, "package ok") || (m.ToolCallID == "c1" && !m.Meta.Denied) {
+			allowed = true
+		}
+		if m.ToolCallID == "c2" && m.Meta.Denied {
+			denied = true
+		}
+	}
+	if !allowed {
+		t.Fatal("allow-listed command must execute headless without an approver")
+	}
+	if !denied {
+		t.Fatal("non-allowed command must still be headless-denied")
+	}
+}
+
+func TestDenyBeatsAllow(t *testing.T) {
+	// deny is absolute: even an allow-listed shape is refused when it hits
+	// the deny-list (here: user deny pattern on echo, allow on echo too)
+	steps := []provider.FakeStep{
+		{ToolCalls: []provider.ToolCall{call("c1", "run_command", `{"command":"echo blocked"}`)}},
+		textStep("ok"),
+	}
+	reg := newToolRegistry(t)
+	dl, _ := tools.NewDenyList([]string{`echo`})
+	al, _ := tools.NewAllowList([]string{`echo`})
+	reg.Env().SetDenyList(dl)
+	reg.Env().SetAllowList(al)
+	eng, sess := newEngine(t, &provider.Fake{Steps: steps}, Config{})
+	eng.Tools = reg
+	eng.SetAutoApprove()
+
+	if err := eng.Run(stdctx.Background(), sess, "go"); err != nil {
+		t.Fatal(err)
+	}
+	content, denied := firstToolContent(t, sess)
+	if !denied {
+		t.Fatalf("deny must beat allow, got %q", content)
+	}
+}
 func TestDenyListUserPatterns(t *testing.T) {
 	steps := []provider.FakeStep{
 		{ToolCalls: []provider.ToolCall{call("c1", "run_command", `{"command":"nuke-the-server.exe"}`)}},

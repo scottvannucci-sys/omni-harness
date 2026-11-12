@@ -119,8 +119,13 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	al, err := tools.NewAllowList(c.allowPatterns)
+	if err != nil {
+		return nil, err
+	}
 	reg := tools.NewRegistry(tools.NewEnv(workDir, c.maxOutput))
 	reg.Env().SetDenyList(dl)
+	reg.Env().SetAllowList(al)
 	if err := reg.RegisterBuiltins(); err != nil {
 		return nil, err
 	}

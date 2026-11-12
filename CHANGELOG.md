@@ -2,6 +2,23 @@
 
 All notable changes to omni-harness. Dates are 2026.
 
+## Unreleased (1.1 line)
+
+### Added
+- **`edit_file` tool** — literal search/replace editing (token-cheap vs whole-file
+  rewrites): exact-match semantics, `replace_all`, workspace-confined, read-gate,
+  guidance errors for not-found/ambiguous matches.
+- **Command allow-list** — `safety.command_allow_patterns` (+`OMNI_COMMAND_ALLOW_PATTERNS`):
+  pre-approved command shapes run without the approval prompt in every mode.
+  Gate order is deny-list → allow-list → session grants → approver; deny stays absolute.
+- **`grep` / `glob` tools** (read-only) — regex content search with `include` filters
+  and numbered `file:line` matches; path search with `**` support, newest-first,
+  capped output. Both skip VCS/build/dependency directories.
+
+### Changed
+- Builtin toolset is now read/write/edit/grep/glob/run_command/job_output/job_kill;
+  the system prompt and every surface pick up the new tools automatically.
+
 ## 1.0.0-rc1 — 2026-11-11
 
 First release candidate: the full v0.0→v0.7 roadmap implemented, live-verified,

@@ -88,11 +88,20 @@ func doctorCmd(args []string) error {
 	_, statErr := os.Stat(path)
 	check("config file", path, statErr == nil, map[bool]string{true: "", false: "not found (run `omni init`)"}[statErr == nil])
 
-	// 2. deny patterns compile
+	// 2. deny + allow patterns compile
 	if _, err := tools.NewDenyList(c.denyPatterns); err != nil {
 		check("deny patterns", "invalid", false, err.Error())
 	} else {
 		check("deny patterns", fmt.Sprintf("%d user pattern(s) + built-ins", len(c.denyPatterns)), true, "")
+	}
+	if _, err := tools.NewAllowList(c.allowPatterns); err != nil {
+		check("allow patterns", "invalid", false, err.Error())
+	} else {
+		detail := "none configured (commands will ask for approval)"
+		if len(c.allowPatterns) > 0 {
+			detail = fmt.Sprintf("%d pre-approved pattern(s)", len(c.allowPatterns))
+		}
+		check("allow patterns", detail, true, "")
 	}
 
 	// 3. endpoint reachable + model resolution

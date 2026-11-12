@@ -24,15 +24,23 @@ fail closed to approval-required.
 - Violations return guidance: `… is outside the workspace (…) — writes are
   confined…; ask the user to move the target or work inside it`.
 
-## 3. The command deny-list (absolute gate)
+## 3. The command deny-list (absolute gate) and allow-list (pre-approval)
 
-- Built-in patterns: filesystem-root destroys (`rm -rf /`, `Remove-Item C:\`,
+- Built-in deny patterns: filesystem-root destroys (`rm -rf /`, `Remove-Item C:\`,
   `del /f /s c:\`, `rd /s /q c:\`), `format`, `mkfs`, host power control, fork
   bombs, raw disk writes (`dd of=/dev/…`), root lockout (`chmod -R 000 /`).
-- User patterns via config `safety.command_deny_patterns` / env
+- User deny patterns via config `safety.command_deny_patterns` / env
   `OMNI_COMMAND_DENY_PATTERNS` (comma-separated), matched case-insensitively;
   invalid patterns fail at startup.
-- The deny-list runs **before** grants and **before** any approver —
+- **Allow-list (v1.1)**: `safety.command_allow_patterns` /
+  `OMNI_COMMAND_ALLOW_PATTERNS` pre-approve command shapes (e.g. `go test.*`,
+  `git (status|diff|log)`). Allowed commands skip the approval prompt in every
+  mode — including headless default-deny. The gate order is
+  **deny-list → allow-list → session grants → approver → headless default-deny**:
+  deny is absolute and can never be overridden by an allow entry. Allow
+  patterns are also case-insensitive regex fragments; prefer specific shapes
+  (`go test`, `git status`) over broad roots (`go` would allow `go run …`).
+- The deny-list runs **before** grants, allows and any approver —
   `--auto-approve` cannot bypass it. Denials are guidance tool results
   (`Meta.Denied`), phrased so the model proposes a narrower action instead of
   retrying. Live-verified: the model explicitly refused to route around the

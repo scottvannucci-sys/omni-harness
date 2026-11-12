@@ -16,8 +16,9 @@ type Env struct {
 	WorkDir        string // relative tool paths resolve against this
 	MaxOutputBytes int    // hard cap applied by the engine; tools also self-cap
 
-	deny *DenyList // command deny-list (set via SetDenyList)
-	Jobs *Jobs     // background job registry (v0.7)
+	deny  *DenyList  // command deny-list (set via SetDenyList)
+	allow *AllowList // command allow-list (set via SetAllowList; v1.1)
+	Jobs  *Jobs      // background job registry (v0.7)
 
 	mu        sync.Mutex
 	readFiles map[string]struct{} // absolute paths read this session (write_file gate)
@@ -32,6 +33,12 @@ func (e *Env) SetDenyList(d *DenyList) { e.deny = d }
 
 // DenyList returns the installed deny-list (nil-safe).
 func (e *Env) DenyList() *DenyList { return e.deny }
+
+// SetAllowList installs the pre-approved command list (v1.1).
+func (e *Env) SetAllowList(a *AllowList) { e.allow = a }
+
+// AllowList returns the installed allow-list (nil-safe).
+func (e *Env) AllowList() *AllowList { return e.allow }
 
 func (e *Env) MarkRead(absPath string) {
 	e.mu.Lock()
@@ -65,9 +72,13 @@ func NewRegistry(env *Env) *Registry {
 
 func (r *Registry) Env() *Env { return r.env }
 
-// RegisterBuiltins adds the builtin toolset (v0.7 includes job tools).
+// RegisterBuiltins adds the builtin toolset (v1.1 includes search + edit).
 func (r *Registry) RegisterBuiltins() error {
-	for _, t := range []Tool{NewReadFile(r.env), NewWriteFile(r.env), NewRunCommand(r.env), NewJobOutput(r.env.Jobs), NewJobKill(r.env.Jobs)} {
+	for _, t := range []Tool{
+		NewReadFile(r.env), NewWriteFile(r.env), NewEditFile(r.env),
+		NewGrep(r.env), NewGlob(r.env),
+		NewRunCommand(r.env), NewJobOutput(r.env.Jobs), NewJobKill(r.env.Jobs),
+	} {
 		if err := r.Register(t); err != nil {
 			return err
 		}

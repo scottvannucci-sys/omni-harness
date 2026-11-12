@@ -75,6 +75,8 @@ thinking (dimmed, or live with `-v`), and telemetry (`25.2 tok/s · ctx 10.6k/1.
 | Long-running commands | `run_command(background:true)` → job id → `job_output` poll / `job_kill`; jobs survive Ctrl-C |
 | Context management | automatic: calibrated token estimates, auto-discovered context window, whole-turn compaction with model-written rolling summaries (recorded in the transcript) |
 | Telemetry | per-step tok/s and context-used vs window in every surface |
+| Editing & search | the model edits with literal `edit_file` (cheap, exact-match) and finds things with read-only `grep`/`glob` — no approval needed to look |
+| Fewer approval prompts | `safety.command_allow_patterns: ["go test.*", "git (status\|diff\|log)"]` pre-approves command shapes; the deny-list still wins over everything |
 
 ## Evals (the regression gate)
 
