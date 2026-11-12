@@ -127,5 +127,8 @@ func (t *HTTPTransport) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// the GUI ships inside the binary; a stale cached page would silently
+	// miss new features — browsers must revalidate every load
+	w.Header().Set("Cache-Control", "no-store")
 	w.Write([]byte(indexHTML))
 }

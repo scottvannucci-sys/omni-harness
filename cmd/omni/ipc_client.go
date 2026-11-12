@@ -201,6 +201,19 @@ func printNotification(f ipc.Frame) {
 		}
 		json.Unmarshal(f.Params, &p)
 		fmt.Printf("\n▸ compacted: %d evicted, %d kept\n", p.Evicted, p.Kept)
+	case ipc.NotifyUsage:
+		var p struct {
+			ContextTokens int     `json:"contextTokens"`
+			WindowTokens  int     `json:"windowTokens"`
+			OutTokens     int     `json:"outTokens"`
+			TokPerSec     float64 `json:"tokPerSec"`
+		}
+		json.Unmarshal(f.Params, &p)
+		win := ""
+		if p.WindowTokens > 0 {
+			win = fmt.Sprintf("/%d", p.WindowTokens)
+		}
+		fmt.Printf("\n▸ [usage] %.1f tok/s · ctx %d%s · %d out\n", p.TokPerSec, p.ContextTokens, win, p.OutTokens)
 	case ipc.NotifyTurnComplete:
 		var o ipc.TurnOutcome
 		json.Unmarshal(f.Params, &o)

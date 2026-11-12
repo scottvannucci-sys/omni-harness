@@ -67,12 +67,12 @@ func (l *cliListener) ApprovalRequested(tool, args string) {}
 func (l *cliListener) Usage(info engine.UsageInfo) {
 	l.lastUsage = info
 	if l.verbose && info.OutTokens > 0 {
-		fmt.Fprintf(l.w, "\n%s▸ %s tok/s · ctx %s%s%s%s\n",
+		fmt.Fprintf(l.w, "\n%s▸ %s tok/s · ctx %s%s · %s out%s\n",
 			ansiDim,
 			formatRate(info.TokPerSec),
 			formatTokens(info.ContextTokens),
 			windowSuffix(info.WindowTokens),
-			formatTokens(info.OutTokens)+" out",
+			formatTokens(info.OutTokens),
 			ansiReset)
 	}
 }

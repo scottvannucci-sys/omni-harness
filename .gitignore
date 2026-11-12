@@ -4,3 +4,6 @@ dist/
 .omni/
 .toolchain/
 tui/target/
+
+# user task artifacts (created by agent runs)
+*.py
