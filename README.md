@@ -68,7 +68,8 @@ thinking (dimmed, or live with `-v`), and telemetry (`25.2 tok/s · ctx 10.6k/1.
 
 | What | How |
 |---|---|
-| Sessions & resume | `omni sessions` (list, `-grep "terms"` to search transcripts); `omni run -resume <id> "continue"` |
+| Sessions & resume | `omni sessions` (list with token totals, `-grep "terms"` to search transcripts, `-view <id>` to pretty-print one, `-tail N`); `omni run -resume <id> "continue"` |
+| Runaway protection | `engine.max_turn_tokens` aborts a turn that generates too much (partial output kept, transcript resumable); `max_steps` bounds tool loops |
 | Branch an experiment | `omni run -resume <id> -fork-at <n> "what if…"` — copies messages 0..n into a new session, source untouched |
 | Skills | drop `skills/*.md` files (front-matter `description:` optional); the model sees the catalog and loads full text via `load_skill` |
 | Sub-agents | the model delegates self-contained subtasks via its `task` tool; children cannot recurse and share the same approvals |

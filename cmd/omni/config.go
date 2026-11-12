@@ -27,6 +27,7 @@ type fileConfig struct {
 		ContextWindow      int   `json:"context_window"`
 		ReserveOutput      int   `json:"reserve_output"`
 		Subagents          *bool `json:"subagents"`
+		MaxTurnTokens      int   `json:"max_turn_tokens"`
 	} `json:"engine"`
 	UI struct {
 		ShowReasoning bool `json:"show_reasoning"`
@@ -65,6 +66,7 @@ type cfg struct {
 	reviewEdits           bool // write/edit go through approval with a diff
 	defaultAllowReadonly  bool // curated read-only commands pre-approved (default true)
 	subagents             bool // task tool enabled (v0.6); default true
+	maxTurnTokens         int  // per-turn output budget (0 = unlimited)
 	mcpServers            map[string]mcpServerConfig
 }
 
@@ -149,6 +151,9 @@ func loadConfig() cfg {
 				if fc.Engine.Subagents != nil {
 					c.subagents = *fc.Engine.Subagents
 				}
+				if fc.Engine.MaxTurnTokens > 0 {
+					c.maxTurnTokens = fc.Engine.MaxTurnTokens
+				}
 				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
 					c.sessionsDir = v
 				}
@@ -219,6 +224,12 @@ func loadConfig() cfg {
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_DEFAULT_ALLOW_READONLY")); v == "0" || strings.EqualFold(v, "false") {
 		c.defaultAllowReadonly = false
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_MAX_TURN_TOKENS")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			c.maxTurnTokens = n
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_SUBAGENTS")); v == "0" || strings.EqualFold(v, "false") {
 		c.subagents = false

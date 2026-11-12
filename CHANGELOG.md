@@ -5,6 +5,14 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Tier-2 QoL round** — `omni sessions -view <id>` (pretty transcripts: roles,
+  tool calls with timing, denial markers, auto-compaction summaries, token
+  totals; `-tail N` for the last N messages) and an in/out token column in
+  `omni sessions`; **per-turn token budget** (`engine.max_turn_tokens` / env
+  `OMNI_MAX_TURN_TOKENS`) that aborts runaway turns mid-generation with
+  partial output kept (protocol `turn.complete{reason:"budget"}`); a
+  **hand-rolled markdown renderer** in the web GUI (fenced code, code spans,
+  bold/italic, headings, lists — HTML-escaped, no dependencies, no build step).
 - **MCP round 2: reconnect-with-backoff + live community-server verification** —
   a crashed server reconnects transparently on the next tool use (capped 3
   attempts, exponential backoff; exactly-one-restart covered by test);

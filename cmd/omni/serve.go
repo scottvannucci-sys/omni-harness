@@ -280,6 +280,8 @@ func (h *serveHandler) SubmitTurn(p ipc.TurnSubmitParams) *ipc.RPCError {
 		outcome.Reason = "interrupted"
 	case errors.Is(runErr, engine.ErrMaxSteps):
 		outcome.Reason = "max_steps"
+	case errors.Is(runErr, engine.ErrTurnBudget):
+		outcome.Reason = "budget"
 	default:
 		outcome.Reason = "error"
 		outcome.Error = runErr.Error()

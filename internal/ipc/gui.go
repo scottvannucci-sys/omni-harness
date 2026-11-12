@@ -18,6 +18,10 @@ header #hdr { flex:1; overflow:hidden; text-overflow:ellipsis; }
 header select, header button { background:#1e1e22; color:var(--fg); border:1px solid #33333a; font:12px ui-monospace,Consolas,monospace; padding:2px 6px; cursor:pointer; max-width:340px; }
   #log { flex:1; overflow-y:auto; padding:10px 14px; }
   .row { margin:2px 0; white-space:pre-wrap; word-break:break-word; }
+  .mdcode { background:#1a1a1e; border:1px solid #2a2a30; padding:8px 10px; margin:6px 0; overflow-x:auto; white-space:pre; font-size:13px; }
+  .mdh { font-weight:bold; margin:8px 0 2px; }
+  .row ul, .row ol { margin:2px 0; padding-left:22px; }
+  .row code { background:#1a1a1e; padding:1px 4px; border-radius:3px; }
   .pref { color:var(--dim); user-select:none; }
   .dim { color:var(--dim); }
   .ok { color:var(--ok); } .err { color:var(--err); } .warn { color:var(--warn); }
@@ -43,6 +47,63 @@ header select, header button { background:#1e1e22; color:var(--fg); border:1px s
 </div>
 <form id="f"><input id="in" autocomplete="off" placeholder="type a task, Enter to run"><button id="send">run</button></form>
 <script>
+// ── tiny markdown renderer (stdlib-free, v1.1 Tier-2) ───────────────────
+// Handles: fenced code blocks, inline code spans, **bold**, *italic*,
+// headings, bullet/numbered lists, paragraphs. Everything is HTML-escaped
+// first — no injection path from model output.
+// (No literal backticks below: this file is a Go raw string; BT is the
+// backtick character, built via char code.)
+
+function esc(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+const BT = String.fromCharCode(96);
+function inlineMd(s) {
+  let h = esc(s);
+  h = h.replace(new RegExp(BT + '([^' + BT + ']+)' + BT, 'g'), '<code>$1</code>');
+  h = h.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  h = h.replace(/\*([^*\n]+)\*/g, '<i>$1</i>');
+  return h;
+}
+function mdToHtml(src) {
+  const lines = src.split('\n');
+  let html = '', inCode = false, inList = false, listTag = '';
+  const closeList = () => { if (inList) { html += '</' + listTag + '>'; inList = false; } };
+  const fence = new RegExp('^' + BT + BT + BT + '(\\w*)\\s*$');
+  for (const raw of lines) {
+    const m = raw.match(fence);
+    if (m) {
+      closeList();
+      if (!inCode) { html += '<pre class="mdcode">'; inCode = true; }
+      else { html += '</pre>'; inCode = false; }
+      continue;
+    }
+    if (inCode) { html += esc(raw) + '\n'; continue; }
+    const t = raw.trim();
+    if (!t) { closeList(); continue; }
+    const h = t.match(/^(#{1,3})\s+(.*)/);
+    if (h) { closeList(); html += '<div class="mdh">' + inlineMd(h[2]) + '</div>'; continue; }
+    const ul = t.match(/^[-*]\s+(.*)/);
+    if (ul) {
+      if (!inList || listTag !== 'ul') { closeList(); html += '<ul>'; inList = true; listTag = 'ul'; }
+      html += '<li>' + inlineMd(ul[1]) + '</li>';
+      continue;
+    }
+    const ol = t.match(/^\d+[.)]\s+(.*)/);
+    if (ol) {
+      if (!inList || listTag !== 'ol') { closeList(); html += '<ol>'; inList = true; listTag = 'ol'; }
+      html += '<li>' + inlineMd(ol[1]) + '</li>';
+      continue;
+    }
+    closeList();
+    html += '<p>' + inlineMd(t) + '</p>';
+  }
+  closeList();
+  if (inCode) html += '</pre>';
+  return html;
+}
+// ── end markdown ────────────────────────────────────────────────────────
+
 const log = document.getElementById('log'), hdr = document.getElementById('hdr'),
       banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
       form = document.getElementById('f'), input = document.getElementById('in'),
@@ -52,7 +113,10 @@ let sessionId = null, nextId = 1, pending = {}, inputHistory = [], historyPos = 
 function row(prefix, text, cls) {
   const d = document.createElement('div'); d.className = 'row';
   const p = document.createElement('span'); p.className = 'pref'; p.textContent = prefix.padStart(9) + ' ';
-  const t = document.createElement('span'); if (cls) t.className = cls; t.textContent = text;
+  const t = document.createElement('span'); if (cls) t.className = cls;
+  // assistant text renders as markdown; everything else stays plain
+  if (prefix.trim() === 'omni' && !cls) t.innerHTML = mdToHtml(text);
+  else t.textContent = text;
   d.appendChild(p); d.appendChild(t); log.appendChild(d);
   log.scrollTop = log.scrollHeight;
 }

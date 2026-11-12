@@ -175,6 +175,8 @@ func submitTurn(sess *session.Session, eng *engine.Engine, line string, verbose 
 	}
 	switch {
 	case runErr == nil:
+	case errors.Is(runErr, engine.ErrTurnBudget):
+		fmt.Println("▸ turn token budget reached — partial output kept; raise engine.max_turn_tokens for longer turns")
 	case errors.Is(runErr, engine.ErrInterrupted):
 		fmt.Println("⏹ interrupted — transcript kept, still in session " + sess.ID)
 	case errors.Is(runErr, engine.ErrMaxSteps):

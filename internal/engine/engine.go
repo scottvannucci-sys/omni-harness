@@ -20,6 +20,9 @@ var (
 	ErrInterrupted = errors.New("turn interrupted")
 	// ErrMaxSteps means the step budget ran out; the session stays resumable.
 	ErrMaxSteps = errors.New("reached the step limit without a final answer")
+	// ErrTurnBudget means the turn's output-token budget ran out; the
+	// session stays resumable (v1.1).
+	ErrTurnBudget = errors.New("reached the turn token budget")
 )
 
 // Config bounds one engine instance.
@@ -32,6 +35,9 @@ type Config struct {
 	// DefaultAllowReadonly pre-approves the curated read-only command list
 	// (safety.default_allow_readonly, v1.1). Default: true.
 	DefaultAllowReadonly bool
+	// MaxTurnTokens aborts a turn once its model output exceeds this many
+	// tokens (0 = unlimited). The transcript stays resumable.
+	MaxTurnTokens int
 }
 
 func (c *Config) defaults() {
@@ -121,8 +127,13 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 		catalog = e.skillStore.CatalogLines()
 	}
 	system := hcontext.SystemPrompt(e.Tools.Env().WorkDir, names(toolNames), catalog, e.instructions)
+	turnOut := 0
 
 	for step := 0; step < e.Cfg.MaxSteps; step++ {
+		// per-turn output budget: check BEFORE the next model call (v1.1)
+		if e.Cfg.MaxTurnTokens > 0 && turnOut >= e.Cfg.MaxTurnTokens {
+			return fmt.Errorf("%w: %d of %d tokens used", ErrTurnBudget, turnOut, e.Cfg.MaxTurnTokens)
+		}
 		kept, cerr := e.compactHistory(ctx, sess, system, toolNames)
 		if cerr != nil {
 			return cerr
@@ -150,6 +161,7 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 		if sess.Append(assistant) != nil {
 			return fmt.Errorf("session write failed")
 		}
+		turnOut += assistant.Meta.OutputTokens
 		e.observeStep(system, toolNames, msgs, assistant.Meta, stepStart)
 
 		if len(assistant.ToolCalls) == 0 {
@@ -172,11 +184,15 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 
 // consume streams one model response into an assistant message. sent is the
 // exact message list the request carried, for estimator calibration.
+// While streaming, an approximate in-flight guard (chars/4 ≈ tokens) aborts
+// a runaway response mid-generation when MaxTurnTokens is set — the loop-
+// level exact check alone can't stop a single oversized step.
 func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event, sent []provider.Message) (provider.Message, error) {
 	var (
 		content   string
 		reasoning string
 		msg       provider.Message
+		chars     int
 	)
 	msg.Role = provider.RoleAssistant
 	msg.Meta = &provider.Meta{At: time.Now()}
@@ -185,6 +201,11 @@ func (e *Engine) consume(ctx stdctx.Context, stream <-chan provider.Event, sent 
 		switch ev.Kind {
 		case provider.EventDelta:
 			content += ev.Text
+			chars += len(ev.Text)
+			if e.Cfg.MaxTurnTokens > 0 && chars/4 >= e.Cfg.MaxTurnTokens {
+				msg.Content = content
+				return msg, fmt.Errorf("%w: response exceeded ~%d tokens while streaming (partial text kept)", ErrTurnBudget, e.Cfg.MaxTurnTokens)
+			}
 			if e.L != nil {
 				e.L.Delta(ev.Text)
 			}

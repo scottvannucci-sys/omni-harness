@@ -152,6 +152,9 @@ type Info struct {
 	FirstTask string    `json:"firstTask"`
 	Modified  time.Time `json:"modified"`
 	SizeBytes int64     `json:"sizeBytes"`
+	TotalIn   int       `json:"totalIn"`
+	TotalOut  int       `json:"totalOut"`
+	Messages  int       `json:"messages"`
 }
 
 // Search returns sessions whose transcript contains all terms
@@ -234,12 +237,16 @@ func List(dir string) ([]Info, error) {
 				if json.Unmarshal(sc.Bytes(), &env) != nil || env.Type != "msg" {
 					continue
 				}
-				if env.Message.Role == provider.RoleUser {
+				info.Messages++
+				if env.Message.Meta != nil {
+					info.TotalIn += env.Message.Meta.InputTokens
+					info.TotalOut += env.Message.Meta.OutputTokens
+				}
+				if env.Message.Role == provider.RoleUser && info.FirstTask == "" && !(env.Message.Meta != nil && env.Message.Meta.Summary) {
 					info.FirstTask = strings.TrimSpace(env.Message.Content)
 					if len(info.FirstTask) > 80 {
 						info.FirstTask = info.FirstTask[:80] + "…"
 					}
-					break
 				}
 			}
 			f.Close()

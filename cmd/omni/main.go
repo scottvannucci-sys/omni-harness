@@ -133,7 +133,7 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	eng := &engine.Engine{
 		Provider: newProvider(c),
 		Tools:    reg,
-		Cfg:      engine.Config{MaxSteps: maxSteps, MaxToolOutputBytes: c.maxOutput, ReviewEdits: c.reviewEdits, DefaultAllowReadonly: c.defaultAllowReadonly},
+		Cfg:      engine.Config{MaxSteps: maxSteps, MaxToolOutputBytes: c.maxOutput, ReviewEdits: c.reviewEdits, DefaultAllowReadonly: c.defaultAllowReadonly, MaxTurnTokens: c.maxTurnTokens},
 	}
 	// stream background-job output to the active surface's listener
 	reg.Env().SetJobNotifier(func(jobID, chunk string) {
@@ -445,6 +445,9 @@ func runCmd(args []string) error {
 	switch {
 	case runErr == nil:
 		return nil
+	case errors.Is(runErr, engine.ErrTurnBudget):
+		fmt.Fprintln(os.Stderr, "notice: the turn token budget ran out; partial output is saved — raise engine.max_turn_tokens to continue further")
+		return nil
 	case errors.Is(runErr, engine.ErrMaxSteps):
 		fmt.Fprintf(os.Stderr, "notice: the step budget ran out; resume with: omni run -resume %s \"continue\"\n", sess.ID)
 		return nil
@@ -459,8 +462,23 @@ func sessionsCmd(args []string) error {
 	c := loadConfig()
 	fs := flag.NewFlagSet("sessions", flag.ExitOnError)
 	grep := fs.String("grep", "", "only sessions whose transcript contains all terms (case-insensitive)")
+	view := fs.String("view", "", "pretty-print one session's transcript by id")
+	tail := fs.Int("tail", 0, "with -view: show only the last N messages")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *view != "" {
+		path, err := sessionIDArg(c.sessionsDir, *view)
+		if err != nil {
+			return err
+		}
+		sess, err := session.Load(path)
+		if err != nil {
+			return err
+		}
+		defer sess.Close()
+		fmt.Print(session.View(sess, session.ViewOptions{Tail: *tail}))
+		return nil
 	}
 	var infos []session.Info
 	var err error
@@ -482,7 +500,9 @@ func sessionsCmd(args []string) error {
 		return nil
 	}
 	for _, in := range infos {
-		fmt.Printf("%s  %s  %6s  %s\n", in.ID, in.Modified.Format("2006-01-02 15:04"), formatBytes(int(in.SizeBytes)), in.FirstTask)
+		fmt.Printf("%s  %s  %6s  in/out %5d/%-5d  %s\n",
+			in.ID, in.Modified.Format("2006-01-02 15:04"), formatBytes(int(in.SizeBytes)),
+			in.TotalIn, in.TotalOut, in.FirstTask)
 	}
 	return nil
 }
