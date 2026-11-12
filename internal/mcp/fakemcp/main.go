@@ -16,6 +16,11 @@ type req struct {
 	ID      *json.Number    `json:"id"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
 type tool struct {
@@ -30,6 +35,12 @@ func reply(id *json.Number, result any) {
 }
 
 func main() {
+	// sampling state: when a tools/call(sample) starts an LLM round trip we
+	// must remember the ORIGINAL call id — replying to the sampling
+	// request's id instead would drop the client's pending call (this bug
+	// hung both sides; caught by TestSamplingRoundTrip)
+	pendingSampleReplyID := ""
+	pendingSampleCallID := ""
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	for sc.Scan() {
@@ -63,6 +74,11 @@ func main() {
 					Description: "Kills the server process. For reconnect testing.",
 					InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
 				},
+				{
+					Name:        "sample",
+					Description: "Requests LLM sampling from the client and returns the sampled text.",
+					InputSchema: json.RawMessage(`{"type":"object","properties":{"prompt":{"type":"string","description":"prompt to sample"}},"required":["prompt"]}`),
+				},
 			}})
 		case "tools/call":
 			var p struct {
@@ -86,11 +102,53 @@ func main() {
 				})
 			case "crash":
 				os.Exit(7)
+			case "sample":
+				var a struct {
+					Prompt string `json:"prompt"`
+				}
+				json.Unmarshal(p.Arguments, &a)
+				// server→client request: sampling/createMessage; the original
+				// tools/call id is stashed — the tool result answers THAT
+				reqID := json.Number("9001")
+				b, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0", "id": &reqID, "method": "sampling/createMessage",
+					"params": map[string]any{
+						"messages": []map[string]any{
+							{"role": "user", "content": map[string]any{"type": "text", "text": a.Prompt}},
+						},
+						"maxTokens": 100,
+					},
+				})
+				fmt.Println(string(b))
+				pendingSampleReplyID = "9001"
+				pendingSampleCallID = r.ID.String()
 			default:
 				b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": r.ID, "error": map[string]any{"code": -32602, "message": "unknown tool"}})
 				fmt.Println(string(b))
 			}
 		default:
+			if r.ID != nil && pendingSampleReplyID != "" && r.ID.String() == pendingSampleReplyID {
+				// the client's sampling reply: answer the ORIGINAL tools/call
+				callID := json.Number(pendingSampleCallID)
+				pendingSampleReplyID = ""
+				pendingSampleCallID = ""
+				if r.Error == nil && r.Result != nil {
+					var res struct {
+						Content struct {
+							Text string `json:"text"`
+						} `json:"content"`
+					}
+					if json.Unmarshal(r.Result, &res) == nil && res.Content.Text != "" {
+						reply(&callID, map[string]any{
+							"content": []map[string]any{{"type": "text", "text": "sampled: " + res.Content.Text}},
+						})
+						continue
+					}
+				}
+				b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": &callID, "error": map[string]any{"code": -32000, "message": "sampling unavailable or empty"}})
+				fmt.Println(string(b))
+				continue
+			}
 			if r.ID != nil {
 				b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": r.ID, "error": map[string]any{"code": -32601, "message": "method not found: " + r.Method}})
 				fmt.Println(string(b))

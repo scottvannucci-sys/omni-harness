@@ -46,14 +46,35 @@ type Client struct {
 	in   io.WriteCloser
 	r    *bufio.Reader
 
-	mu      sync.Mutex
+	wmu     sync.Mutex // serializes ALL writes to c.in (requests + responses)
+	mu      sync.Mutex // guards nextID + pending
 	nextID  int
 	pending map[int]chan rpcReply
+
+	sampler SampleFunc // nil = sampling/createMessage is refused
 
 	stderrLog io.WriteCloser
 	closed    chan struct{}
 	dead      bool
 }
+
+// SampleMessage is one message of a sampling request.
+type SampleMessage struct {
+	Role string // "user" | "assistant"
+	Text string
+}
+
+// SampleRequest is the client-side view of sampling/createMessage params.
+type SampleRequest struct {
+	Messages     []SampleMessage
+	SystemPrompt string
+	MaxTokens    int
+}
+
+// SampleFunc answers a server's sampling request. Implementations call a
+// model and return the sampled text. Errors surface to the server as
+// JSON-RPC errors (well-behaved servers degrade gracefully).
+type SampleFunc func(req SampleRequest) (string, error)
 
 type rpcReply struct {
 	Result json.RawMessage
@@ -117,8 +138,9 @@ func Start(name string, cfg ServerConfig, stderrLog io.WriteCloser) (*Client, er
 	return c, nil
 }
 
-// readLoop routes replies to waiting callers. Server→client requests are not
-// supported in v1 (ignored); notifications are dropped.
+// readLoop routes replies to waiting callers and answers server→client
+// requests (sampling when a sampler is installed; everything else is
+// refused so servers degrade rather than hang).
 func (c *Client) readLoop() {
 	defer close(c.closed)
 	for {
@@ -133,6 +155,8 @@ func (c *Client) readLoop() {
 		}
 		var f struct {
 			ID     *json.Number    `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 			Result json.RawMessage `json:"result"`
 			Error  *RPCError       `json:"error"`
 		}
@@ -141,6 +165,10 @@ func (c *Client) readLoop() {
 		}
 		if f.ID == nil {
 			continue // notification
+		}
+		if f.Method != "" {
+			c.handleServerRequest(f.ID, f.Method, f.Params)
+			continue
 		}
 		id, _ := f.ID.Int64()
 		c.mu.Lock()
@@ -156,6 +184,64 @@ func (c *Client) readLoop() {
 		}
 		ch <- reply
 	}
+}
+
+// handleServerRequest answers a server→client request.
+func (c *Client) handleServerRequest(id *json.Number, method string, params json.RawMessage) {
+	if method != "sampling/createMessage" || c.sampler == nil {
+		c.respondError(id, -32601, "method not supported by client: "+method)
+		return
+	}
+	var p struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+		SystemPrompt string `json:"systemPrompt"`
+		MaxTokens    int    `json:"maxTokens"`
+	}
+	if json.Unmarshal(params, &p) != nil {
+		c.respondError(id, -32700, "unreadable sampling params")
+		return
+	}
+	req := SampleRequest{SystemPrompt: p.SystemPrompt, MaxTokens: p.MaxTokens}
+	for _, m := range p.Messages {
+		req.Messages = append(req.Messages, SampleMessage{Role: m.Role, Text: m.Content.Text})
+	}
+	text, err := c.sampler(req)
+	if err != nil {
+		c.respondError(id, -32000, "sampling failed: "+err.Error())
+		return
+	}
+	result := map[string]any{
+		"role":    "assistant",
+		"model":   "omni-harness",
+		"content": map[string]any{"type": "text", "text": text},
+	}
+	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+	c.writeLine(b)
+}
+
+// SetSampler enables sampling/createMessage handling for this server.
+// Nil (the default) refuses sampling requests — fail closed.
+func (c *Client) SetSampler(f SampleFunc) { c.sampler = f }
+
+func (c *Client) respondError(id *json.Number, code int, msg string) {
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": id,
+		"error": map[string]any{"code": code, "message": msg},
+	})
+	c.writeLine(b)
+}
+
+// writeLine is the single serialized write path (requests + responses).
+func (c *Client) writeLine(b []byte) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	fmt.Fprintf(c.in, "%s\n", b)
 }
 
 func (c *Client) failAll(reason string) {
@@ -185,9 +271,7 @@ func (c *Client) call(method string, params any) (json.RawMessage, error) {
 	c.mu.Unlock()
 
 	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-	if _, err := fmt.Fprintf(c.in, "%s\n", req); err != nil {
-		return nil, fmt.Errorf("mcp: write failed: %v", err)
-	}
+	c.writeLine(req)
 	reply := <-ch
 	if reply.Err != nil {
 		return nil, reply.Err
@@ -196,12 +280,14 @@ func (c *Client) call(method string, params any) (json.RawMessage, error) {
 }
 
 func (c *Client) notify(method string, params any) error {
-	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method})
+	var req []byte
 	if params != nil {
 		req, _ = json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	} else {
+		req, _ = json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method})
 	}
-	_, err := fmt.Fprintf(c.in, "%s\n", req)
-	return err
+	c.writeLine(req)
+	return nil
 }
 
 // ListTools returns the server's advertised tools.

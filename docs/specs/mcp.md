@@ -52,6 +52,27 @@ Servers that fail to start degrade gracefully: a stderr note names the log
 file, the rest of the harness runs without them. `omni doctor` checks each
 configured server's executable (PATH lookup) and prints the line.
 
+## 6. Sampling (round 3)
+
+Servers can ask the client for LLM completions (`sampling/createMessage`) —
+useful for agentic servers that need a model mid-task. Design:
+
+- **Opt-in per server**: `mcp.servers.<name>.sampling: true`. Default is
+  refuse — an external server silently spinning our model would break the
+  fail-closed principle.
+- The engine installs a sampler closure over the configured provider: server
+  messages are mapped to canonical messages, the server's `systemPrompt` is
+  honored, `maxTokens` is capped at 4096 (a server cannot demand an unlimited
+  generation through us). Provider errors become JSON-RPC errors so
+  well-behaved servers degrade gracefully.
+- **Write serialization**: all frames to the server (our requests + our
+  responses to server requests) go through one write mutex — concurrent
+  tool calls plus sampling would otherwise interleave JSON lines (a latent
+  race the sampling tests forced into the open).
+- Fake-server coverage: round trip (prompt reaches the sampler, sampled text
+  returns as the tool result), refusal (clean JSON-RPC error, connection
+  stays healthy), and 8 concurrent calls with zero mangled replies.
+
 ## 5. Verification
 
 - `internal/mcp` tests run against a **real helper process**

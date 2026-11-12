@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,8 +37,8 @@ func TestHandshakeListAndCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools) != 3 {
-		t.Fatalf("tools = %d, want 3", len(tools))
+	if len(tools) != 4 {
+		t.Fatalf("tools = %d, want 4", len(tools))
 	}
 	found := map[string]bool{}
 	for _, tl := range tools {
@@ -46,7 +47,7 @@ func TestHandshakeListAndCall(t *testing.T) {
 			t.Errorf("tool %q has no inputSchema", tl.Name)
 		}
 	}
-	for _, want := range []string{"echo", "boom", "crash"} {
+	for _, want := range []string{"echo", "boom", "crash", "sample"} {
 		if !found[want] {
 			t.Errorf("missing tool %q", want)
 		}
@@ -89,4 +90,68 @@ func TestServerCrashIsGuidance(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("post-crash calls must fail fast with 'not running', got: %v", last)
+}
+
+func TestSamplingRoundTrip(t *testing.T) {
+	c := fakeServerStart(t)
+	c.SetSampler(func(req SampleRequest) (string, error) {
+		if len(req.Messages) == 0 || req.Messages[0].Text == "" {
+			t.Errorf("sampler got empty messages: %+v", req)
+		}
+		if req.MaxTokens != 100 {
+			t.Errorf("maxTokens = %d, want 100 (server's request honored)", req.MaxTokens)
+		}
+		return "sampled: " + req.Messages[0].Text, nil
+	})
+
+	res, err := c.CallTool("sample", []byte(`{"prompt":"hello sampler"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError || !strings.Contains(res.Text, "sampled: hello sampler") {
+		t.Fatalf("sampling round trip failed: %+v", res)
+	}
+}
+
+func TestSamplingRefusedWhenNotEnabled(t *testing.T) {
+	c := fakeServerStart(t) // no SetSampler: fail closed
+	// contract: the refusal surfaces as a JSON-RPC error on the tools/call
+	// (the fake server then maps it to a tool error) — the call fails fast,
+	// nothing hangs, the connection stays usable
+	_, err := c.CallTool("sample", []byte(`{"prompt":"hello"}`))
+	if err == nil || !strings.Contains(err.Error(), "sampling unavailable") {
+		t.Fatalf("sampling refusal must error promptly and clearly: %v", err)
+	}
+	// connection still healthy afterwards
+	res, err := c.CallTool("echo", []byte(`{"text":"still alive"}`))
+	if err != nil || res.IsError || !strings.Contains(res.Text, "still alive") {
+		t.Fatalf("connection must survive a refused sampling: %v %+v", err, res)
+	}
+}
+
+func TestConcurrentCallsWriteSafely(t *testing.T) {
+	// the write mutex must keep interleaved requests on separate lines even
+	// when several calls are in flight at once (sub-agents do this)
+	c := fakeServerStart(t)
+	done := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		i := i
+		go func() {
+			res, err := c.CallTool("echo", []byte(`{"text":"concurrent-`+fmt.Sprint(i)+`"}`))
+			if err != nil {
+				done <- err
+				return
+			}
+			if !strings.Contains(res.Text, fmt.Sprintf("echo: concurrent-%d", i)) {
+				done <- fmt.Errorf("mangled reply: %q", res.Text)
+				return
+			}
+			done <- nil
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
 }

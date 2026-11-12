@@ -21,6 +21,12 @@ All notable changes to omni-harness. Dates are 2026.
   verified live against the official `@modelcontextprotocol/server-everything`
   (13 tools): handshake + in-session `everything.echo` call returned
   `Echo: in-session-mcp`.
+- **MCP sampling** — servers may request LLM sampling (`sampling/createMessage`)
+  when opted in per server (`mcp.servers.<name>.sampling: true`; default
+  **refused**, fail closed). Answered via the configured provider (server's
+  `systemPrompt` honored, `maxTokens` capped at 4096), with a serialized write
+  path fixing a latent concurrent-write race, and clean JSON-RPC errors so
+  servers degrade when sampling is off.
 
 ### Fixed
 - **MCP server `env` config was ignored** — `Start()` accepted `Env` but never

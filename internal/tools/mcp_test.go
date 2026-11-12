@@ -40,8 +40,8 @@ func TestRegisterMCPToolsNamespaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 3 {
-		t.Fatalf("registered = %v, want 3", names)
+	if len(names) != 4 {
+		t.Fatalf("registered = %v, want 4", names)
 	}
 	tool, ok := reg.Get("fs.echo")
 	if !ok {
