@@ -25,6 +25,8 @@ pub enum Notif {
     Compacted { evicted: i64, kept: i64 },
     TurnComplete { reason: String, error: Option<String> },
     ApprovalRequest { tool: String, summary: String, pending: bool },
+    /// Step telemetry (v1.0): tok/s EMA + context estimate vs window.
+    Usage { context_tokens: i64, window_tokens: i64, out_tokens: i64, tok_per_sec: f64 },
     Unknown(String),
 }
 
@@ -225,6 +227,12 @@ fn decode_notif(method: &str, params: &Value) -> Notif {
             tool: s("tool"),
             summary: s("summary"),
             pending: params.get("status").and_then(|v| v.as_str()) == Some("pending"),
+        },
+        "usage" => Notif::Usage {
+            context_tokens: n("contextTokens"),
+            window_tokens: n("windowTokens"),
+            out_tokens: n("outTokens"),
+            tok_per_sec: params.get("tokPerSec").and_then(|v| v.as_f64()).unwrap_or(0.0),
         },
         other => Notif::Unknown(other.to_string()),
     }

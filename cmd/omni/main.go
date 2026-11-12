@@ -41,6 +41,12 @@ func main() {
 		err = sessionsCmd(os.Args[2:])
 	case "eval":
 		err = evalCmd(os.Args[2:])
+	case "init":
+		err = initCmd(os.Args[2:])
+	case "doctor":
+		err = doctorCmd(os.Args[2:])
+	case "version":
+		err = versionCmd(os.Args[2:])
 	case "models":
 		err = modelsCmd(os.Args[2:])
 	case "help", "-h", "--help":
@@ -72,6 +78,10 @@ Usage:
   omni sessions            List saved sessions
   omni sessions -grep ...  ... only those whose transcript matches all terms
   omni run -resume <id> -fork-at <n>   Branch from message n into a new session
+  omni eval                Run scenario evals from evals/*.json
+  omni init                Write a starter config (~/.omni-harness/config.json)
+  omni doctor              Diagnose endpoint, model, context, safety setup
+  omni version             Print the version
   omni models              List models served at the endpoint
 
 Configuration (first match wins: env > ~/.omni-harness/config.json > defaults):
@@ -380,6 +390,9 @@ func runCmd(args []string) error {
 	fmt.Printf("\n▸ session %s (%d msgs) — %s elapsed", sess.ID, len(sess.Messages), time.Since(start).Round(time.Millisecond))
 	if sess.TotalIn+sess.TotalOut > 0 {
 		fmt.Printf(" — tokens in/out: %d/%d", sess.TotalIn, sess.TotalOut)
+	}
+	if u := eng.LastUsage(); u.TokPerSec > 0 {
+		fmt.Printf(" — %.1f tok/s · ctx %s%s", u.TokPerSec, formatTokens(u.ContextTokens), windowSuffix(u.WindowTokens))
 	}
 	fmt.Println()
 

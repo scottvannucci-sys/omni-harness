@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"omni-harness/internal/engine"
 	"omni-harness/internal/provider"
 )
 
@@ -22,6 +23,7 @@ type cliListener struct {
 	verbose bool
 	// per-turn state: show one dim thinking marker when reasoning is hidden
 	thinkingShown bool
+	lastUsage     engine.UsageInfo
 }
 
 func (l *cliListener) Delta(text string) { fmt.Fprint(l.w, text) }
@@ -59,6 +61,49 @@ func (l *cliListener) Compacted(evicted, kept int) {
 // ApprovalRequested is a no-op in the CLI: the approver renders the
 // decision prompt itself.
 func (l *cliListener) ApprovalRequested(tool, args string) {}
+
+// Usage prints a dim telemetry line per step in verbose mode; the final
+// summaries read eng.LastUsage() regardless.
+func (l *cliListener) Usage(info engine.UsageInfo) {
+	l.lastUsage = info
+	if l.verbose && info.OutTokens > 0 {
+		fmt.Fprintf(l.w, "\n%s▸ %s tok/s · ctx %s%s%s%s\n",
+			ansiDim,
+			formatRate(info.TokPerSec),
+			formatTokens(info.ContextTokens),
+			windowSuffix(info.WindowTokens),
+			formatTokens(info.OutTokens)+" out",
+			ansiReset)
+	}
+}
+
+// LastUsage exposes the most recent step's telemetry to the commands.
+func (l *cliListener) LastUsage() engine.UsageInfo { return l.lastUsage }
+
+func formatRate(tps float64) string {
+	if tps <= 0 {
+		return "?"
+	}
+	return fmt.Sprintf("%.1f", tps)
+}
+
+func formatTokens(n int) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1fM", float64(n)/(1<<20))
+	case n >= 1000:
+		return fmt.Sprintf("%.1fk", float64(n)/1000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+func windowSuffix(window int) string {
+	if window <= 0 {
+		return ""
+	}
+	return "/" + formatTokens(window)
+}
 
 func previewArgs(raw json.RawMessage) string {
 	s := strings.Join(strings.Fields(string(raw)), " ")

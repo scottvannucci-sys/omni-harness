@@ -48,6 +48,9 @@ type Listener interface {
 	Compacted(evicted, kept int)
 	// ApprovalRequested reports that a tool is waiting for a human decision.
 	ApprovalRequested(tool, argsSummary string)
+	// Usage reports one finished model step's telemetry (tok/s EMA, context
+	// estimate vs window).
+	Usage(info UsageInfo)
 }
 
 // Engine runs turns against a provider with a tool registry.
@@ -71,6 +74,9 @@ type Engine struct {
 	// depth (v0.6); see subagent.go
 	subagentCfg *SubagentConfig
 	skillStore  *tools.SkillStore
+
+	// telemetry (v1.0); see usage.go
+	usage usageState
 }
 
 // SetSkillStore enables skills: the catalog joins the system prompt and a
@@ -105,6 +111,7 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 		}
 		msgs := hcontext.Assemble(system, kept)
 
+		stepStart := time.Now()
 		stream, err := e.Provider.Stream(ctx, msgs, toolNames)
 		if err != nil {
 			return err // adapter errors are already in the guidance register
@@ -125,6 +132,7 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 		if sess.Append(assistant) != nil {
 			return fmt.Errorf("session write failed")
 		}
+		e.observeStep(system, toolNames, msgs, assistant.Meta, stepStart)
 
 		if len(assistant.ToolCalls) == 0 {
 			return nil // final answer

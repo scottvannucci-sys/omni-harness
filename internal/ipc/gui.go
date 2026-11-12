@@ -100,8 +100,13 @@ function handleNotif(n) {
       const cls = p.reason === 'done' ? 'ok' : (p.reason === 'interrupted' ? 'warn' : (p.error ? 'err' : 'warn'));
       row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : '') + ' · ' + (p.durationMs || 0) + 'ms · tokens ' + (p.tokensIn || 0) + '/' + (p.tokensOut || 0), cls);
       break;
+    case 'usage':
+      const ctxS = p.windowTokens > 0 ? (p.contextTokens/1000).toFixed(1) + 'k / ' + (p.windowTokens/1000).toFixed(0) + 'k' : (p.contextTokens/1000).toFixed(1) + 'k';
+      hdr.textContent = hdrBase + ' · ' + (p.tokPerSec || 0).toFixed(1) + ' tok/s · ctx ' + ctxS;
+      break;
   }
 }
+let hdrBase = 'omni';
 function firstLine(s) { return s.split('\n')[0].slice(0, 100); }
 
 const es = new EventSource('/events');
@@ -111,7 +116,8 @@ es.onerror = () => { hdr.textContent = 'omni — event stream lost (reconnecting
 async function boot() {
   try {
     const init = await rpc('initialize', {protocol: 1, client: 'web-gui'});
-    hdr.textContent = 'omni — ' + (init.model || '?') + ' @ ' + (init.baseUrl || '');
+    hdrBase = 'omni — ' + (init.model || '?') + ' @ ' + (init.baseUrl || '');
+    hdr.textContent = hdrBase;
     sessionId = (await rpc('session.new', {})).sessionId;
     row('▸', 'session ' + sessionId + ' — type a task', 'dim');
   } catch (e) {

@@ -122,6 +122,17 @@ func (l serveListener) Compacted(evicted, kept int) {
 	l.h.emitTurn(ipc.NotifyCompacted, map[string]any{"evicted": evicted, "kept": kept})
 }
 
+// Usage forwards step telemetry to all attached clients (TUI/GUI status).
+func (l serveListener) Usage(info engine.UsageInfo) {
+	l.h.emitTurn(ipc.NotifyUsage, map[string]any{
+		"contextTokens": info.ContextTokens,
+		"windowTokens":  info.WindowTokens,
+		"outTokens":     info.OutTokens,
+		"durationMs":    info.DurationMS,
+		"tokPerSec":     info.TokPerSec,
+	})
+}
+
 // ApprovalRequested is a no-op here: the notification is emitted by the
 // serveHandler approver with full request details.
 func (l serveListener) ApprovalRequested(tool, args string) {}

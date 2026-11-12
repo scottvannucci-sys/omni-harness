@@ -126,6 +126,9 @@ func chatCmd(args []string) error {
 		eng.L = &cliListener{w: os.Stdout, verbose: *verbose}
 		runErr := runTurnInteractive(eng, sess, line, sigCh)
 		fmt.Println()
+		if u := eng.LastUsage(); u.TokPerSec > 0 {
+			fmt.Printf("▸ %s tok/s · ctx %s%s\n", formatRate(u.TokPerSec), formatTokens(u.ContextTokens), windowSuffix(u.WindowTokens))
+		}
 		switch {
 		case runErr == nil:
 		case errors.Is(runErr, engine.ErrInterrupted):

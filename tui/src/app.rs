@@ -27,6 +27,10 @@ pub struct App {
     pub scroll_back: u16,
     /// pending approval: (tool, args summary) — y/a/n keys answer it
     pub approval: Option<(String, String)>,
+    /// telemetry (v1.0): rolling tok/s and context estimate vs window
+    pub tok_per_sec: f64,
+    pub context_tokens: i64,
+    pub window_tokens: i64,
     stream_buf: String,
 }
 
@@ -90,6 +94,9 @@ impl App {
             turn_running: false,
             scroll_back: 0,
             approval: None,
+            tok_per_sec: 0.0,
+            context_tokens: 0,
+            window_tokens: 0,
             stream_buf: String::new(),
         }
     }
@@ -199,6 +206,12 @@ impl App {
                             self.approval = Some((tool.clone(), summary.clone()));
                             self.push("▸", &format!("approval needed: {tool} {summary} — [y] once, [a] session, [n] deny"), false);
                         }
+                    }
+                    Notif::Usage { context_tokens, window_tokens, out_tokens, tok_per_sec } => {
+                        self.tok_per_sec = tok_per_sec;
+                        self.context_tokens = context_tokens;
+                        self.window_tokens = window_tokens;
+                        let _ = out_tokens;
                     }
                     Notif::Unknown(m) => {
                         self.push("▸", &format!("(unhandled notification: {m})"), true);
@@ -328,6 +341,17 @@ pub(crate) fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>
 /// each, until `pane height + scroll_back` visual rows are collected, then
 /// slice. PageUp/PageDown scroll in visual rows; new content never yanks
 /// the view while scrolled up.
+/// fmt_k renders token counts compactly (1234 → "1.2k", 1048576 → "1.0M").
+fn fmt_k(n: i64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{n}")
+    }
+}
+
 /// The wrapped visual window: newest `h + scroll_back` rows, oldest first.
 /// Pure so the bottom-anchored contract stays unit-tested.
 fn collect_window(
@@ -379,13 +403,18 @@ pub fn render(t: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> std:
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )
         } else {
+            let telemetry = if app.tok_per_sec > 0.0 {
+                format!(" · {:.1} tok/s · ctx {}/{}", app.tok_per_sec, fmt_k(app.context_tokens), fmt_k(app.window_tokens))
+            } else {
+                String::new()
+            };
             let scroll_hint = if app.scroll_back > 0 {
                 format!(" · scrollback {} rows (PgDn to follow)", app.scroll_back)
             } else {
                 String::new()
             };
             Span::styled(
-                format!(" {} · {}{} ", app.model, app.status, scroll_hint),
+                format!(" {} · {}{}{} ", app.model, app.status, telemetry, scroll_hint),
                 Style::default().fg(Color::DarkGray),
             )
         };

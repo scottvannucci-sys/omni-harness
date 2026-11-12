@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to omni-harness. Dates are 2026.
+
+## 1.0.0-rc1 — 2026-11-11
+
+First release candidate: the full v0.0→v0.7 roadmap implemented, live-verified,
+and packaged for hand-off.
+
+### Added
+- **Telemetry** — per-step tok/s (EMA) and context-estimate-vs-window on every
+  surface: CLI run/chat summaries, TUI status bar, GUI header (`usage`
+  notification, additive to protocol v1).
+- **First-run UX** — `omni init` (config template), `omni doctor` (endpoint,
+  model, context window, streaming round-trip, deny patterns, sessions dir,
+  skills), `omni version`.
+- **Web GUI** — `omni serve --http`: embedded single-file vanilla-JS client
+  over `POST /rpc` + `GET /events` (SSE); streaming transcript, tool events,
+  approval banner; zero dependencies, no build step.
+- **Background jobs** — `run_command(background:true)` + `job_output`/`job_kill`;
+  detached processes with file-backed logs; survive turn interrupts.
+- **Eval harness** — `omni eval` runs scenario JSON (task + setup + scripted
+  checks) against any provider; four example scenarios; replayable across
+  adapters/models.
+- **Depth (v0.6)** — `task` sub-agents (fresh context, no recursion, shared
+  approvals), skills (catalog + `load_skill`), `omni sessions -grep`,
+  `-fork-at` branching.
+- **Safety (v0.4)** — permission levels, workspace confinement with
+  symlink-escape checks, absolute command deny-list, human approval flow over
+  IPC/chat/TUI, headless default-deny.
+- **Context management (v0.2)** — calibrated token estimation, auto context
+  window, whole-turn compaction with model-written rolling summaries.
+- **Providers (v0.5)** — OpenAI-dialect adapter (vLLM/LM Studio/tensorfold) +
+  Ollama native adapter behind a 6-scenario conformance suite.
+- **Split architecture (v0.3)** — Go engine + JSON-RPC protocol (stdio/UDS/TCP)
+  + Rust/ratatui TUI as a pure protocol client.
+
+### Verified
+- Live end-to-end against GLM-5.3-Flash: file work, compaction recall,
+  reconnect mid-turn, approval flows, sub-agents, skills, fork semantics,
+  evals (4/4), HTTP+SSE with approvals.
+- Gates: `go test ./...` (conformance included), `go vet`, `gofmt`, Rust tests.
+
+## 0.x line
+
+v0.0 bootstrap → v0.1 CLI → v0.2 context → v0.3 IPC+TUI → v0.4 safety →
+v0.5 providers → v0.6 depth → v0.7 GUI/jobs/evals. Details in docs/ROADMAP.md
+and docs/DECISIONS.md.

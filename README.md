@@ -1,127 +1,125 @@
-omni-harness
-============
+# omni-harness
 
 A speed-first, local-first AI agent harness — your own "DeepSeek Harness" / "Hermes" style stack, built around local models served by Ollama or vLLM.
 
-**Status: v0.7 — the full roadmap (v0.0→v0.7) is implemented.** Web GUI
-(`omni serve --http`, embedded vanilla-JS client over POST /rpc + SSE /events),
-background jobs (`run_command` with `background:true` + `job_output`/`job_kill`),
-and an eval harness (`omni eval`, scenarios in `evals/*.json`). Below it: depth
-(v0.6: sub-agents, skills, search, fork), provider abstraction with a conformance
-suite (v0.5), the safety model (v0.4), the Go engine + JSON-RPC protocol + Rust
-TUI split (v0.3), context management (v0.2), and the streaming CLI (v0.1).
+**Status: 1.0.0-rc1.** The full roadmap is implemented and live-verified: Go engine (agent loop, tools, context management, safety), one JSON-RPC protocol served over stdio/TCP/HTTP, and three clients — a streaming CLI, a Rust TUI, and a web GUI. See [CHANGELOG.md](CHANGELOG.md) for the release history and [docs/ROADMAP.md](docs/ROADMAP.md) for the milestone-by-milestone story.
 
-## Using the web GUI (v0.7)
+## Install
+
+You need [Go 1.22+](https://go.dev/dl/) and (for the TUI) [Rust](https://rustup.rs):
 
 ```powershell
-go run ./cmd/omni serve --http 127.0.0.1:8460
-# open http://127.0.0.1:8460/ — type a task; approvals appear as a red banner
-
-# regression gate for harness changes (four example scenarios)
-go run ./cmd/omni eval
+git clone <your-fork> omni-harness; cd omni-harness
+go build -o bin/omni.exe ./cmd/omni          # the engine + CLI (one binary)
+cargo build                                   # the TUI (tui/target/debug/omni-tui.exe)
 ```
 
-Headless runs are default-deny: `omni run "task"` refuses commands with guidance;
-`-auto-approve` bypasses *asking* (never the deny-list). Deny patterns are
-configurable (`safety.command_deny_patterns` / `OMNI_COMMAND_DENY_PATTERNS`).
-
-## Using the split (v0.3)
+## Configure (2 minutes)
 
 ```powershell
-# terminal 1 — the engine
-go run ./cmd/omni serve --tcp 127.0.0.1:8421
-
-# terminal 2 — the TUI client (Rust; see tui/README for building)
-tui\target\debug\omni-tui.exe 127.0.0.1:8421
-
-# wire-level debugging / scripting without the TUI
-go run ./cmd/omni ipc-client -tcp 127.0.0.1:8421 -script "init; new; submit=say hi"
+omni init      # writes ~/.omni-harness/config.json (never overwrites)
+omni doctor    # checks endpoint, model, context window, streaming, safety, dirs
 ```
 
-## What it is
+Point `provider.base_url` at any **OpenAI-dialect** endpoint (vLLM, LM Studio,
+llama.cpp server, tensorfold) — or set `provider.backend: "ollama"` for Ollama's
+native API. Leave `model` empty to auto-detect. `omni doctor` must end with
+"all checks passed" before your first task.
 
-A harness is everything between a raw model API and the user: the agent loop, tools,
-context management, safety, streaming UI, and extension points. omni-harness implements
-those layers with two priorities:
-
-- **Speed** — compiled core, streaming-first I/O, no runtime startup tax in the hot path.
-- **Local-first** — the primary (day-one) target is a local Ollama/vLLM endpoint; cloud
-  APIs are a later adapter, not a dependency.
-
-## The hybrid stack (the one-sentence answer)
-
-Yes, a polyglot harness is normal — the trick is to split by **process boundary** at the
-UI/IPC edge, not by module inside the agent loop. omni-harness is planned as:
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│  UI layer (TUI + GUI client)          → Rust + ratatui (TUI)    │
-│                                        + a web GUI client later  │
-│                     ▲ IPC: one JSON-RPC protocol, three transports │
-│  CORE (single process)               → Go: loop, tools, context, │
-│    provider client, permissions, session store, plugin host       │
-└─────────────────────────────────────────────────────────────────┘
+```json
+{
+  "provider": { "backend": "openai", "base_url": "http://localhost:8000/v1", "model": "" },
+  "engine":   { "max_steps": 25, "subagents": true },
+  "safety":   { "command_deny_patterns": [] }
+}
 ```
 
-- **Go core** — the agent loop, tool execution, context compaction, HTTP/SSE provider
-  clients, session persistence. Goroutines fit the "stream tokens + run tools concurrently"
-  shape natively; the whole ecosystem is one `go get` away; deployment is one binary.
-- **Rust TUI** — ratatui gives the fastest terminal rendering available and the TUI is a
-  pure *client* of the core over IPC, so Rust stays out of the agent loop entirely.
-- **Optional future pieces** — a web GUI (client of the same IPC), and tiny Python
-  sidecar scripts only for evals/tokenizer work. Nothing in the hot path depends on an
-  interpreted runtime.
+Environment overrides everything: `OMNI_BASE_URL`, `OMNI_MODEL`, `OMNI_API_KEY`,
+`OMNI_MAX_STEPS`, `OMNI_MAX_OUTPUT`, `OMNI_SESSIONS`, `OMNI_CONTEXT_WINDOW`,
+`OMNI_COMMAND_DENY_PATTERNS`, `OMNI_SHOW_REASONING`, `OMNI_SUBAGENTS`.
 
-Adding a language later is additive if — and only if — the IPC protocol is defined in v0.1.
-That is why the plan below sequences the protocol before either UI.
+## First task
+
+```powershell
+omni run "Create hello.txt containing 'hi from omni', then read it back to verify."
+omni chat                                  # interactive multi-turn REPL
+omni serve --http 127.0.0.1:8460           # then open http://127.0.0.1:8460/ (web GUI)
+omni serve --tcp 127.0.0.1:8421            # then: omni-tui.exe 127.0.0.1:8421 (TUI)
+```
+
+Every surface streams tokens, tool events (`▸ run_command …` / `✓ 180ms, 9B`),
+thinking (dimmed, or live with `-v`), and telemetry (`25.2 tok/s · ctx 10.6k/1.0M`).
+
+## The safety model (read this once)
+
+- Tools have permission levels: `read_file` read-only; `write_file` confined to
+  the workspace (symlink escapes included); `run_command` **approval-required**.
+- An **absolute deny-list** stops catastrophic commands (`rm -rf /`, `format`,
+  raw disk writes, …) before anyone is even asked. Add your own via
+  `safety.command_deny_patterns`.
+- Anything else that mutates the world pauses for a human: `omni chat` asks at
+  the prompt (`[y] once / [a] session / [n] decline`), the TUI shows a red
+  banner, GUI clients and `omni ipc-client -script "approve=allow_once"` answer
+  over the protocol.
+- Headless `omni run` is **default-deny** — commands are refused with guidance
+  unless you pass `-auto-approve` (which still cannot bypass the deny-list).
+
+## Everyday features
+
+| What | How |
+|---|---|
+| Sessions & resume | `omni sessions` (list, `-grep "terms"` to search transcripts); `omni run -resume <id> "continue"` |
+| Branch an experiment | `omni run -resume <id> -fork-at <n> "what if…"` — copies messages 0..n into a new session, source untouched |
+| Skills | drop `skills/*.md` files (front-matter `description:` optional); the model sees the catalog and loads full text via `load_skill` |
+| Sub-agents | the model delegates self-contained subtasks via its `task` tool; children cannot recurse and share the same approvals |
+| Long-running commands | `run_command(background:true)` → job id → `job_output` poll / `job_kill`; jobs survive Ctrl-C |
+| Context management | automatic: calibrated token estimates, auto-discovered context window, whole-turn compaction with model-written rolling summaries (recorded in the transcript) |
+| Telemetry | per-step tok/s and context-used vs window in every surface |
+
+## Evals (the regression gate)
+
+```powershell
+omni eval                     # runs evals/*.json against your endpoint
+powershell -File scripts/check.ps1   # the full pre-release gate (fmt/vet/tests/conformance/TUI/evals)
+```
+
+Scenarios are JSON: a task, optional file setup, and scripted checks
+(`file_exists`, `file_contains`, `session_contains`, `tool_used`, `steps_within`).
+The same scenarios replay under any adapter or model.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `could not reach the model server` | endpoint down or wrong `base_url` — run `omni doctor`; for Ollama, `ollama serve` must be running |
+| `model server rejected the request … tool calling` | serve vLLM with `--enable-auto-tool-choice --tool-call-parser hermes`; for Ollama, pick a tool-capable model family (qwen, llama3, mistral) |
+| `run_command … requires user approval, but no approver is available` | headless default-deny — use `omni chat`/`omni serve`, or `omni run -auto-approve` |
+| `outside the workspace` | writes are confined; move the target into the workspace or work inside it |
+| compaction disabled ("no context_length") | set `engine.context_window` in the config |
+| Go commands fail with temp-dir access denied | `go` needs a writable `TMP`/`TEMP`; or use `scripts/check.ps1`, which sets one |
+
+## Architecture in one paragraph
+
+One Go core process owns everything stateful — the agent loop, tools, context,
+sessions, providers — and speaks a versioned JSON-RPC protocol (newline frames
+over stdio/Unix-socket/TCP; the same Handler over HTTP `POST /rpc` + SSE
+`/events` for the GUI). Every UI is a replaceable pure client: kill it
+mid-turn, reconnect, and the same live session keeps streaming. Transcripts are
+append-only JSONL recording exactly what the model saw. Details:
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), with design specs under
+[docs/specs/](docs/specs/) and every irreversible choice logged in
+[docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Documentation map
 
 | Doc | What it covers |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, process model, IPC protocol, data flow, directory layout |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, process model, protocol, transports, data flow |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Milestones v0.0 → v1.0 with acceptance criteria |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | The decision log (language split, chat format, safety, …) |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | The decision log (language split, safety, transports, …) |
 | [docs/specs/agent-loop.md](docs/specs/agent-loop.md) | The core loop, message model, error-as-guidance rules |
-| [docs/specs/providers-local.md](docs/specs/providers-local.md) | Ollama/vLLM adapter design, tool-call parsing, streaming |
-| [docs/specs/context.md](docs/specs/context.md) | Token estimation, calibration, and compaction design |
-
-## Status
-
-**v0.0 implemented and verified** (see docs/ROADMAP.md): OpenAI-dialect provider adapter
-(streaming + tool calls + reasoning passthrough), scripted fake provider, agent engine,
-builtin tools (`read_file`, `write_file`, `run_command`), JSONL session store, headless
-CLI, and unit tests. `go test ./...`, `go vet`, and `gofmt` are all clean, and the first
-live end-to-end task (write → read → verify against GLM-5.3-Flash at an OpenAI-dialect
-endpoint) completed in 8.8s with a saved transcript.
-
-## Quickstart
-
-```powershell
-# one-time: install Go 1.22 or newer
-winget install GoLang.Go        # or download from https://go.dev/dl/
-
-# verify the toolchain and the suite
-go test ./...
-
-# point at your endpoint (defaults to http://192.168.50.206:8888/v1)
-go run ./cmd/omni models
-
-# first end-to-end agent task
-go run ./cmd/omni run "Create hello.txt containing 'hi from omni', then read it back to verify."
-
-# interactive: streaming multi-turn chat (Ctrl-C soft-interrupts a turn)
-go run ./cmd/omni chat
-
-# continue where a previous session left off (history fully restored)
-go run ./cmd/omni sessions
-go run ./cmd/omni run -resume <session-id> "continue the task"
-
-# build the real binary
-go build -o bin/omni.exe ./cmd/omni
-```
-
-Configuration: environment variables beat `~/.omni-harness/config.json`, which beats
-defaults. Env: `OMNI_BASE_URL`, `OMNI_API_KEY`, `OMNI_MODEL`, `OMNI_MAX_STEPS`,
-`OMNI_MAX_OUTPUT`, `OMNI_SESSIONS`, `OMNI_SHOW_REASONING`. Transcripts land in
-`.omni/sessions/*.jsonl` — they record exactly what the model saw.
+| [docs/specs/providers-local.md](docs/specs/providers-local.md) | Adapter design + the conformance suite |
+| [docs/specs/context.md](docs/specs/context.md) | Token estimation, calibration, compaction |
+| [docs/specs/safety.md](docs/specs/safety.md) | Permissions, confinement, deny-list, approvals |
+| [docs/specs/depth.md](docs/specs/depth.md) | Sub-agents, skills, session search & fork |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
