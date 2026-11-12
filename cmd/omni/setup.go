@@ -11,8 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"omni-harness/internal/ipc"
+	"omni-harness/internal/mcp"
 	"omni-harness/internal/provider"
 	"omni-harness/internal/tools"
 )
@@ -109,13 +111,33 @@ func doctorCmd(args []string) error {
 	} else {
 		fmt.Println("· readonly commands          disabled — every command asks for approval")
 	}
-	// MCP servers configured
+	// MCP servers configured: executable check + LIVE handshake probe
 	if len(c.mcpServers) == 0 {
 		fmt.Println("· mcp servers                none configured (optional — see docs/specs/mcp.md)")
 	} else {
 		for name, sc := range c.mcpServers {
-			_, lookErr := exec.LookPath(sc.Command)
-			check("mcp:"+name, sc.Command+" ["+strings.Join(sc.Args, " ")+"]", lookErr == nil, map[bool]string{true: "", false: "executable not found on PATH"}[lookErr == nil])
+			if _, lookErr := exec.LookPath(sc.Command); lookErr != nil {
+				check("mcp:"+name, sc.Command, false, "executable not found on PATH")
+				continue
+			}
+			// live probe: start + initialize + tools/list, then shut down
+			logPath := filepath.Join(".omni", "mcp-"+name+"-doctor.log")
+			os.MkdirAll(filepath.Dir(logPath), 0o755)
+			logFile, _ := os.Create(logPath)
+			start := time.Now()
+			client, err := mcp.Start(name, mcp.ServerConfig{Command: sc.Command, Args: sc.Args, Env: sc.Env}, logFile)
+			if err != nil {
+				check("mcp:"+name, "handshake failed", false, fmt.Sprintf("%v (stderr: %s)", err, logPath))
+				continue
+			}
+			toolList, terr := client.ListTools()
+			dur := time.Since(start).Round(100 * time.Millisecond)
+			client.Close()
+			if terr != nil {
+				check("mcp:"+name, "started, tools/list failed", false, fmt.Sprintf("%v (stderr: %s)", terr, logPath))
+				continue
+			}
+			check("mcp:"+name, fmt.Sprintf("live handshake OK — %d tool(s), %s", len(toolList), dur), true, "")
 		}
 	}
 

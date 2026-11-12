@@ -4,7 +4,21 @@ All notable changes to omni-harness. Dates are 2026.
 
 ## Unreleased (1.1 line)
 
+### Added
+- **MCP round 2: reconnect-with-backoff + live community-server verification** —
+  a crashed server reconnects transparently on the next tool use (capped 3
+  attempts, exponential backoff; exactly-one-restart covered by test);
+  `omni doctor` now runs a **live handshake probe** per configured server
+  (start → initialize → tools/list → shutdown, with duration and tool count);
+  verified live against the official `@modelcontextprotocol/server-everything`
+  (13 tools): handshake + in-session `everything.echo` call returned
+  `Echo: in-session-mcp`.
+
 ### Fixed
+- **MCP server `env` config was ignored** — `Start()` accepted `Env` but never
+  applied it to the child process; npx-based servers in restricted
+  environments (npm cache EPERM) now work via
+  `env: { "npm_config_cache": "…writable path…" }`.
 - **`session.resume` deadlock** (the GUI session-picker hang): a second
   `h.mu.Lock()` inside the resume critical section self-deadlocked every
   protocol-level resume since v0.4 — nothing had driven that exact path until

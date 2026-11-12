@@ -59,8 +59,13 @@ configured server's executable (PATH lookup) and prints the line.
   schemas, echo call, `isError` mapping, and crash → fail-fast guidance.
 - Bridge tests: namespaced registration, schema passthrough, exec through
   the adapter, guidance on `isError`.
-- Live round-1 check (recorded): config-wired fake server → model called
-  `demo.echo` via the bridge and reported `echo: mcp-live-check`.
-- Round 2 (deferred): live verification against a real community server
-  (`@modelcontextprotocol/server-filesystem` or `mcp-server-fetch`), plus
-  reconnect-on-next-use semantics after a crash mid-session.
+- **Round 2 (done)**: reconnect-with-backoff tested (crash tool kills the
+  server → guidance → next call transparently reconnects, exactly one
+  restart, healthy reuse adds none) — and **live verification against the
+  official community server** `@modelcontextprotocol/server-everything`:
+  doctor handshake OK (13 tools, ~6s incl. npx download), in-session
+  `everything.echo` call returned `Echo: in-session-mcp`.
+- Environment note (Windows/restricted dirs): npx-based servers may hit npm
+  cache EPERM; the supported fix is per-server `env`, e.g.
+  `env: { "npm_config_cache": "C:/writable/path" }` (env application was a
+  round-2 bugfix).

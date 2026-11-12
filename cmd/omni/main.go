@@ -161,7 +161,14 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 			fmt.Fprintf(os.Stderr, "note: mcp server %q did not start (%v) — its tools are unavailable; see %s\n", name, err, logPath)
 			continue
 		}
-		names, err := tools.RegisterMCPTools(reg, name, client)
+		restart := func() (*mcp.Client, error) {
+			lf, err := os.Create(logPath) // fresh log per (re)start
+			if err != nil {
+				return nil, err
+			}
+			return mcp.Start(name, mcp.ServerConfig{Command: sc.Command, Args: sc.Args, Env: sc.Env}, lf)
+		}
+		names, err := tools.RegisterMCPTools(reg, name, client, restart)
 		if err != nil {
 			client.Close()
 			return nil, fmt.Errorf("mcp %q: %v", name, err)

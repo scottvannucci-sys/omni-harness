@@ -72,6 +72,15 @@ func (e *RPCError) Error() string { return fmt.Sprintf("mcp %d: %s", e.Code, e.M
 func Start(name string, cfg ServerConfig, stderrLog io.WriteCloser) (*Client, error) {
 	cmd := exec.Command(cfg.Command, cfg.Args...)
 	cmd.Stderr = stderrLog
+	// merge: inherit the harness environment, then apply config overrides
+	// (e.g. npm_config_cache for npx-based servers in restricted dirs)
+	if len(cfg.Env) > 0 {
+		env := os.Environ()
+		for k, v := range cfg.Env {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -236,6 +245,16 @@ func (c *Client) CallTool(tool string, args json.RawMessage) (CallResult, error)
 		}
 	}
 	return CallResult{IsError: out.IsError, Text: strings.Join(texts, "\n")}, nil
+}
+
+// Alive reports whether the server process is still running.
+func (c *Client) Alive() bool {
+	select {
+	case <-c.closed:
+		return false
+	default:
+	}
+	return c.cmd.Process != nil && c.cmd.ProcessState == nil
 }
 
 // Close shuts the server down: stdin close → wait → hard kill on timeout.

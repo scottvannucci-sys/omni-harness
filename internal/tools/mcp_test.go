@@ -34,8 +34,9 @@ func mcpTestClient(t *testing.T) *mcp.Client {
 func TestRegisterMCPToolsNamespaced(t *testing.T) {
 	reg := NewRegistry(NewEnv(t.TempDir(), 4096))
 	client := mcpTestClient(t)
+	restart := func() (*mcp.Client, error) { return mcpTestClient(t), nil }
 
-	names, err := RegisterMCPTools(reg, "fs", client)
+	names, err := RegisterMCPTools(reg, "fs", client, restart)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,12 +69,52 @@ func TestRegisterMCPToolsNamespaced(t *testing.T) {
 func TestMCPToolErrorIsGuidance(t *testing.T) {
 	reg := NewRegistry(NewEnv(t.TempDir(), 4096))
 	client := mcpTestClient(t)
-	if _, err := RegisterMCPTools(reg, "fs", client); err != nil {
+	restart := func() (*mcp.Client, error) { return mcpTestClient(t), nil }
+	if _, err := RegisterMCPTools(reg, "fs", client, restart); err != nil {
 		t.Fatal(err)
 	}
 	tool, _ := reg.Get("fs.boom")
 	_, err := tool.Exec(stdctx.Background(), json.RawMessage(`{}`))
 	if err == nil || !strings.Contains(err.Error(), "reported an error") || !strings.Contains(err.Error(), "synthetic failure") {
 		t.Fatalf("isError must surface as guidance: %v", err)
+	}
+}
+
+func TestMCPReconnectAfterCrash(t *testing.T) {
+	// the crash tool kills the server process; the NEXT call must
+	// transparently reconnect (round 2) and succeed
+	reg := NewRegistry(NewEnv(t.TempDir(), 4096))
+	client := mcpTestClient(t)
+	restarts := 0
+	restart := func() (*mcp.Client, error) {
+		restarts++
+		return mcpTestClient(t), nil
+	}
+	if _, err := RegisterMCPTools(reg, "fs", client, restart); err != nil {
+		t.Fatal(err)
+	}
+
+	crash, _ := reg.Get("fs.crash")
+	echo, _ := reg.Get("fs.echo")
+
+	// 1. crash the server: this call fails with guidance
+	_, err := crash.Exec(stdctx.Background(), json.RawMessage(`{}`))
+	if err == nil || !strings.Contains(err.Error(), "failed during the call") {
+		t.Fatalf("crash call should fail with reconnect guidance, got: %v", err)
+	}
+	// 2. next use reconnects and succeeds
+	out, err := echo.Exec(stdctx.Background(), json.RawMessage(`{"text":"after reconnect"}`))
+	if err != nil || !strings.Contains(out, "echo: after reconnect") {
+		t.Fatalf("reconnect path failed: %v %q", err, out)
+	}
+	if restarts != 1 {
+		t.Fatalf("restarts = %d, want exactly 1", restarts)
+	}
+	// 3. subsequent calls reuse the new connection (no extra restarts)
+	if _, err := echo.Exec(stdctx.Background(), json.RawMessage(`{"text":"again"}`)); err != nil {
+		t.Fatalf("post-reconnect call failed: %v", err)
+	}
+	if restarts != 1 {
+		t.Fatalf("restarts = %d after healthy reuse, want 1", restarts)
 	}
 }
