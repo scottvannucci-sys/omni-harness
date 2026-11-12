@@ -96,7 +96,10 @@ func Load(path string) (*Session, error) {
 		}
 		var env envelope
 		if err := json.Unmarshal(line, &env); err != nil {
-			return nil, fmt.Errorf("session %s: corrupt line: %v", path, err)
+			// a torn line can only be the file tail (kill mid-write with
+			// O_APPEND): keep the intact prefix instead of refusing the
+			// whole transcript — crash recovery beats strictness here
+			break
 		}
 		if env.Type == "msg" {
 			s.record(&env.Message)

@@ -4,6 +4,18 @@ All notable changes to omni-harness. Dates are 2026.
 
 ## Unreleased (1.1 line)
 
+### Fixed
+- **`session.resume` deadlock** (the GUI session-picker hang): a second
+  `h.mu.Lock()` inside the resume critical section self-deadlocked every
+  protocol-level resume since v0.4 — nothing had driven that exact path until
+  the picker. Lock sections are now explicit, the pending-approval notice
+  broadcasts outside the lock, and `session.Load` **skips torn trailing lines**
+  (kill-mid-write crash recovery) instead of refusing the transcript.
+- **GUI null-session window on reload**: boot now auto-resumes the most recent
+  session (reload-and-continue is the default; New creates one), the header
+  always shows the current session id, and submit can never send a null
+  session.
+
 ### Added
 - **Workspace instructions (`omni.md`)** — an `omni.md` in the workspace root plus
   `~/.omni-harness/instructions.md` are automatically prepended to the system

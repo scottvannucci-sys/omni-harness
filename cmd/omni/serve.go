@@ -199,29 +199,39 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 	if err != nil {
 		return ipc.SessionResumeResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: err.Error()}
 	}
+	// lock discipline: acquire/release in explicit sections — a second
+	// h.mu.Lock() inside the critical section self-deadlocked resume (the
+	// GUI session-picker hang), and Go mutexes are not reentrant.
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.activeRunning && h.activeTurnID == id && caller != nil {
-		// reconnect: the new client is attached already (Serve) and will
-		// receive subsequent turn notifications via broadcast
+	if h.activeRunning && h.activeTurnID == id {
+		// reconnect: the fresh client is attached already and will receive
+		// subsequent turn notifications via broadcast
 		_ = caller
 	}
-	// a fresh attach (or resume) may have missed an approval request
-	h.mu.Lock()
 	pending := h.approvalPending
-	h.mu.Unlock()
-	if pending && caller != nil {
-		caller.Emit(ipc.NotifyApprovalRequest, map[string]string{"status": "pending"})
-	}
+	var old *session.Session
 	if h.sess != nil && h.sess.ID != id {
-		h.sess.Close()
+		old = h.sess
+	}
+	h.mu.Unlock()
+
+	if pending {
+		// outside the lock; broadcast reaches every attached client
+		h.Broadcast(ipc.NotifyApprovalRequest, map[string]string{"status": "pending"})
+	}
+	if old != nil {
+		old.Close()
 	}
 	s, err := session.Load(path)
 	if err != nil {
 		return ipc.SessionResumeResult{}, rpcInternal(err)
 	}
+
+	h.mu.Lock()
 	h.sess = s
-	return ipc.SessionResumeResult{SessionID: s.ID, Snapshot: h.snapshotLocked(s)}, nil
+	snap := h.snapshotLocked(s)
+	h.mu.Unlock()
+	return ipc.SessionResumeResult{SessionID: s.ID, Snapshot: snap}, nil
 }
 
 func (h *serveHandler) SubmitTurn(p ipc.TurnSubmitParams) *ipc.RPCError {

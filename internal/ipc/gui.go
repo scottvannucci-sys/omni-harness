@@ -134,12 +134,15 @@ const es = new EventSource('/events');
 es.onmessage = e => { try { handleNotif(JSON.parse(e.data)); } catch {} };
 es.onerror = () => { hdr.textContent = 'omni — event stream lost (reconnecting…)'; };
 
+// boot: the GUI NEVER has a null session — reload auto-resumes the most
+// recent one (reload-and-continue is the default), or creates one.
 async function boot() {
   try {
     const init = await rpc('initialize', {protocol: 1, client: 'web-gui'});
     hdrBase = 'omni — ' + (init.model || '?') + ' @ ' + (init.baseUrl || '');
-    hdr.textContent = hdrBase;
-    await refreshSessions(null);
+    const sessions = (await rpc('session.list', {})).sessions || [];
+    if (sessions.length) await switchSession(sessions[0].id);
+    else await newSession();
   } catch (e) {
     hdr.textContent = 'omni — ' + e.message;
   }
@@ -173,13 +176,19 @@ async function refreshSessions(selectId) {
   } catch {}
 }
 
+async function setCurrent(id) {
+  sessionId = id;
+  await refreshSessions(id); // keep the dropdown in sync with reality
+  hdr.textContent = hdrBase + ' · session ' + id.slice(0, 13);
+}
+
 async function switchSession(id) {
   if (!id || id === sessionId) return;
   log.innerHTML = '';
   closeStream();
   try {
     const res = await rpc('session.resume', {sessionId: id});
-    sessionId = res.sessionId;
+    await setCurrent(res.sessionId);
     renderSnapshot(res.snapshot);
     row('▸', 'resumed session ' + sessionId, 'dim');
     banner.style.display = 'none';
@@ -198,10 +207,10 @@ newBtn.onclick = () => newSession();
 async function newSession() {
   try {
     const res = await rpc('session.new', {});
-    sessionId = res.sessionId;
     log.innerHTML = '';
+    closeStream();
+    await setCurrent(res.sessionId);
     row('▸', 'new session ' + sessionId, 'dim');
-    await refreshSessions(sessionId);
     banner.style.display = 'none';
   } catch (e) { row('▸', e.message, 'err'); }
 }
@@ -217,6 +226,7 @@ form.onsubmit = async ev => {
   historyPos = -1;
   row('    you', text);
   try {
+    if (!sessionId) await newSession(); // defensive: never submit without a session
     await rpc('turn.submit', {sessionId, text, idempotencyKey: 'gui-' + Date.now() + '-' + Math.random().toString(36).slice(2)});
   } catch (e) { row('▸', e.message, 'err'); }
 };
