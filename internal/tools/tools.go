@@ -24,6 +24,10 @@ type Env struct {
 	sandboxOn    bool
 	sandboxMemMB int
 
+	// board onChange hook (v1.1 multi-agent): fires when board tools mutate
+	// the kanban board (serve wires it to a GUI refresh notification)
+	boardOnChange func()
+
 	mu        sync.Mutex
 	readFiles map[string]struct{} // absolute paths read this session (write_file gate)
 }
@@ -58,6 +62,9 @@ func (e *Env) SetSandbox(enabled bool, maxMemMB int) {
 }
 
 func (e *Env) Sandbox() (bool, int) { return e.sandboxOn, e.sandboxMemMB }
+
+// SetBoardOnChange installs the kanban-board mutation hook.
+func (e *Env) SetBoardOnChange(f func()) { e.boardOnChange = f }
 
 func (e *Env) MarkRead(absPath string) {
 	e.mu.Lock()
@@ -102,6 +109,7 @@ func (r *Registry) RegisterBuiltins() error {
 			return err
 		}
 	}
+	RegisterBoardTools(r)
 	return nil
 }
 

@@ -5,6 +5,18 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Kanban board + worker agents (multi-agent)** — every workspace has a
+  file-backed board (`<workspace>/.omni/board.json`; backlog → todo →
+  in-progress → review → done). The model reads and updates it with
+  `board_list`/`board_add`/`board_move`/`board_note` (board mutations are
+  prompt-visible in the system prompt and broadcast `board.updated` to the
+  GUI); the GUI has a **board pane** (chat|board toggle: columns, add card,
+  move, open the linked session). **▶ worker** on a card spawns a detached
+  worker agent: it claims the card (→ in-progress), runs in its own session
+  with the card as instructions, and moves it to review when done — bounded
+  by `agents.max_workers` (default 3), approvals still session-routed, no
+  worker spawning workers. Verified live: a worker created the requested
+  file and parked the card in review with a verification note.
 - **Saved model profiles + quick switcher** — define multiple endpoint+model
   presets in the GUI (`"models"` in config: name → backend/base_url/model/
   optional api key), switch between them from a **dropdown in the topbar**

@@ -64,6 +64,31 @@ const indexHTML = `<!doctype html>
   #modelSel { background:var(--panel); border:1px solid var(--line); border-radius:8px;
     color:var(--text); font:12px ui-monospace,Consolas,monospace; padding:2px 6px; cursor:pointer;
     max-width:220px; flex:none; }
+  .viewbtn { background:none; border:1px solid var(--line); border-radius:8px; color:var(--dim);
+    font:inherit; font-size:12px; padding:2px 10px; cursor:pointer; flex:none; }
+  .viewbtn.active { color:var(--accent); border-color:var(--accent); }
+
+  /* ── board pane (kanban, v1.1 multi-agent) ── */
+  #boardPane { display:none; flex:1; overflow-x:auto; padding:14px; gap:10px; }
+  #boardPane.active { display:flex; }
+  #boardPane.hidden ~ #log, body.board-mode #log { display:none; }
+  .bcol { flex:1; min-width:210px; background:var(--panel); border:1px solid var(--line);
+    border-radius:10px; padding:8px; display:flex; flex-direction:column; gap:6px; max-height:100%; }
+  .bcol h4 { margin:0 0 2px; font-size:11px; letter-spacing:.1em; text-transform:uppercase;
+    color:var(--dim); text-align:center; }
+  .bcard { background:var(--side); border:1px solid var(--line); border-radius:8px; padding:7px 9px;
+    font-size:12px; cursor:default; }
+  .bcard .t { word-break:break-word; }
+  .bcard .m { color:var(--dim); font-size:10px; margin-top:3px; display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .bcard .m a { color:var(--accent); cursor:pointer; text-decoration:none; }
+  .bcard .m select { background:var(--side); border:1px solid var(--line); border-radius:6px;
+    color:var(--dim); font:10px ui-monospace,Consolas,monospace; }
+  .bcard .m button { background:none; border:1px solid var(--line); border-radius:6px; color:var(--accent);
+    font:10px inherit; padding:0 6px; cursor:pointer; }
+  .bcard .m button:hover { border-color:var(--accent); }
+  .badd { display:flex; gap:4px; margin-bottom:4px; }
+  .badd input { flex:1; background:var(--side); border:1px solid var(--line); border-radius:6px;
+    color:var(--text); font:12px inherit; padding:4px 7px; outline:none; min-width:0; }
   .meterwrap { margin-left:auto; width:140px; height:6px; background:var(--panel);
     border-radius:4px; overflow:hidden; flex:none; }
   #meter { display:block; height:100%; width:0; background:var(--accent); border-radius:4px;
@@ -169,9 +194,12 @@ const indexHTML = `<!doctype html>
     <div id="topbar">
       <span id="hdr">omni — connecting…</span>
       <select id="modelSel" title="switch model (saved presets)"></select>
+      <button id="viewBoard" class="viewbtn" title="kanban board">board</button>
+      <button id="viewChat" class="viewbtn active" title="chat">chat</button>
       <span class="meterwrap"><span id="meter"></span></span>
       <span id="tokrate"></span>
     </div>
+    <div id="boardPane"></div>
     <div id="log"></div>
     <div class="banner" id="approval">
       <span id="approvalText"></span>
@@ -455,11 +483,15 @@ function handleNotif(n) {
     case 'job.output':
       row('[' + (p.jobId || 'job') + ']', p.chunk || '', 'dim', sid);
       break;
+    case 'board.updated':
+      if (boardPane.className === 'active') renderBoard();
+      break;
     case 'turn.complete':
       closeStream(sid);
       const cls = p.reason === 'done' ? 'ok' : (p.reason === 'interrupted' ? 'warn' : (p.error ? 'err' : 'warn'));
       row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : '') + ' · ' + (p.durationMs || 0) + 'ms · tokens ' + (p.tokensIn || 0) + '/' + (p.tokensOut || 0), cls, sid);
       renderRecent();
+      if (boardPane.className === 'active') renderBoard(); // workers move cards
       break;
     case 'usage':
       if (sid && sid !== activeSid) break; // telemetry belongs to the visible tab
@@ -791,6 +823,77 @@ function renderSafety() {
 async function openSettingsRefresh() {
   S = await rpc('settings.get', {});
   renderSettings(); note('');
+}
+
+// ── kanban board pane (v1.1 multi-agent) ────────────────────────────────
+const boardPane = document.getElementById('boardPane'),
+      viewBoard = document.getElementById('viewBoard'), viewChat = document.getElementById('viewChat');
+const COLS = ['backlog', 'todo', 'in-progress', 'review', 'done'];
+
+viewBoard.onclick = () => setPane('board');
+viewChat.onclick = () => setPane('chat');
+function setPane(p) {
+  const boardMode = p === 'board';
+  boardPane.className = boardMode ? 'active' : '';
+  document.getElementById('log').style.display = boardMode ? 'none' : '';
+  document.getElementById('f').style.display = boardMode ? 'none' : '';
+  document.querySelector('.hint').style.display = boardMode ? 'none' : '';
+  viewBoard.className = 'viewbtn' + (boardMode ? ' active' : '');
+  viewChat.className = 'viewbtn' + (!boardMode ? ' active' : '');
+  if (boardMode) renderBoard();
+}
+
+async function renderBoard() {
+  try {
+    const snap = await rpc('board.get', {});
+    boardPane.innerHTML = '';
+    for (const col of COLS) {
+      const colEl = el('div', 'bcol');
+      colEl.appendChild(el('h4', null, col));
+      if (col === 'todo') {
+        const add = el('div', 'badd');
+        const inp = el('input'); inp.placeholder = 'new card…';
+        inp.onkeydown = async ev => {
+          if (ev.key !== 'Enter' || !inp.value.trim()) return;
+          await rpc('board.add', {title: inp.value.trim(), column: 'todo'});
+          renderBoard();
+        };
+        add.appendChild(inp); colEl.appendChild(add);
+      }
+      for (const c of snap.cards.filter(x => x.column === col)) {
+        const card = el('div', 'bcard');
+        card.appendChild(el('div', 't', c.title));
+        const m = el('div', 'm');
+        m.appendChild(el('span', null, c.id));
+        if (c.agent) m.appendChild(el('span', null, '· ' + c.agent));
+        if (c.session) {
+          const open = el('a', null, 'open');
+          open.onclick = () => { setPane('chat'); switchSession(c.session); };
+          m.appendChild(open);
+        }
+        const mv = el('select');
+        for (const cc of COLS) { const o = el('option', null, cc); o.value = cc; if (cc === col) o.selected = true; mv.appendChild(o); }
+        mv.onchange = async () => { await rpc('board.move', {id: c.id, column: mv.value}); renderBoard(); };
+        m.appendChild(mv);
+        if ((col === 'backlog' || col === 'todo') && !c.agent) {
+          const w = el('button', null, '▶ worker');
+          w.title = 'spawn a worker agent on this card';
+          w.onclick = async () => {
+            w.textContent = 'starting…';
+            try {
+              const res = await rpc('agent.start', {cardId: c.id});
+              row('▸', 'worker started on ' + c.id + ' — session ' + res.sessionId, 'dim');
+              renderBoard();
+            } catch (e) { w.textContent = '▶ worker'; row('▸', 'worker failed: ' + e.message, 'err'); }
+          };
+          m.appendChild(w);
+        }
+        card.appendChild(m);
+        colEl.appendChild(card);
+      }
+      boardPane.appendChild(colEl);
+    }
+  } catch (e) { boardPane.innerHTML = ''; boardPane.appendChild(el('div', 'mnote', 'board unavailable: ' + e.message)); }
 }
 </script>
 </body>

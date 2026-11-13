@@ -491,6 +491,65 @@ func (s *Server) dispatch(req *Request) {
 			return
 		}
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "board.get":
+		if hs, ok := s.h.(interface {
+			BoardGet() (BoardSnapshot, *RPCError)
+		}); ok {
+			res, rpcErr := hs.BoardGet()
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "board not supported by this handler"})
+	case "board.add":
+		var p struct {
+			Title  string `json:"title"`
+			Column string `json:"column"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.Title == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "title required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			BoardAdd(string, string) (BoardSnapshot, *RPCError)
+		}); ok {
+			res, rpcErr := hs.BoardAdd(p.Title, p.Column)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "board not supported by this handler"})
+	case "board.move":
+		var p struct {
+			ID     string `json:"id"`
+			Column string `json:"column"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.ID == "" || p.Column == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "id and column required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			BoardMove(string, string) (BoardSnapshot, *RPCError)
+		}); ok {
+			res, rpcErr := hs.BoardMove(p.ID, p.Column)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "board not supported by this handler"})
+	case "agent.start":
+		var p struct {
+			CardID string `json:"cardId"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.CardID == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "cardId required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			AgentStart(string) (AgentStartResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.AgentStart(p.CardID)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent.start not supported by this handler"})
 	default:
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method: " + req.Method})
 	}
@@ -551,6 +610,25 @@ type UIModelProfile struct {
 	Model     string `json:"model"`
 	APIKeySet bool   `json:"apiKeySet"`
 	Active    bool   `json:"active"`
+}
+
+// UICard is one kanban card on the wire.
+type UICard struct {
+	ID      string   `json:"id"`
+	Title   string   `json:"title"`
+	Column  string   `json:"column"`
+	Session string   `json:"session,omitempty"`
+	Agent   string   `json:"agent,omitempty"`
+	Notes   []string `json:"notes,omitempty"`
+}
+
+type BoardSnapshot struct {
+	Cards []UICard `json:"cards"`
+}
+
+type AgentStartResult struct {
+	SessionID string `json:"sessionId"`
+	CardID    string `json:"cardId"`
 }
 
 type SettingsSetResult struct {

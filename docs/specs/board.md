@@ -1,8 +1,27 @@
-# Spec: Kanban board + multi-agent orchestration (design)
+# Spec: Kanban board + multi-agent orchestration
 
-Status: **design, deferred** (DECISIONS #30). This document exists so the
-next round starts from an agreed model rather than a blank page. Target:
-v1.2 after real daily use tells us which parts matter.
+Status: **phases 1+2 implemented** (v1.1, DECISIONS #33); phase 3 (review
+loop) remains future work. The design below was written before
+implementation and kept as the record of intent; deviations are noted
+inline.
+
+## 0. Implementation status (v1.1)
+
+- **Board**: `internal/board`, file at `<workspace>/.omni/board.json`,
+  atomic writes, onChange hook → `board.updated` notification. Per-workspace
+  by construction (board tools resolve against the engine's workdir).
+- **Tools**: `board_list` / `board_add` / `board_move` / `board_note`
+  registered for every engine; system prompt carries one line per open card.
+- **GUI**: chat|board toggle; five columns; add card, move (select), open
+  linked session, ▶ worker; live refresh on `board.updated`/`turn.complete`.
+- **Workers**: `agent.start` claims the card (→ in-progress), creates a
+  session, runs the engine with worker instructions; `agents.max_workers`
+  (default 3) caps concurrency; failed workers release their claim; workers
+  cannot spawn workers (the `task` sub-agent remains one-shot, and workers
+  are sessions, not a recursion path).
+- Deviation from the design: board mutators are **read-permissioned** (no
+  approval) because the board file is harness-owned metadata, not user
+  files — recorded in DECISIONS #33.
 
 ## 1. The two features and their coupling
 

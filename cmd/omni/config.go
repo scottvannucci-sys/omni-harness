@@ -32,6 +32,9 @@ type fileConfig struct {
 	UI struct {
 		ShowReasoning bool `json:"show_reasoning"`
 	} `json:"ui"`
+	Agents struct {
+		MaxWorkers int `json:"max_workers"` // concurrent board workers (v1.1)
+	} `json:"agents"`
 	Safety struct {
 		CommandDenyPatterns  []string `json:"command_deny_patterns"`
 		CommandAllowPatterns []string `json:"command_allow_patterns"`
@@ -79,6 +82,7 @@ type cfg struct {
 	sandbox               bool // OS process sandbox (Job Objects); default true
 	sandboxMemMB          int  // per-process memory cap; default 2048 (0 = none)
 	subagents             bool // task tool enabled (v0.6); default true
+	maxWorkers            int  // concurrent board workers (v1.1); default 3
 	maxTurnTokens         int  // per-turn output budget (0 = unlimited)
 	mcpServers            map[string]mcpServerConfig
 	projects              map[string]string       // named workspaces (v1.1)
@@ -126,6 +130,7 @@ func loadConfig() cfg {
 		defaultAllowReadonly: true,
 		sandbox:              true,
 		sandboxMemMB:         2048,
+		maxWorkers:           3,
 	}
 
 	if path, err := configFilePathFn(); err == nil {
@@ -208,6 +213,9 @@ func loadConfig() cfg {
 				}
 				if fc.Engine.MaxTurnTokens > 0 {
 					c.maxTurnTokens = fc.Engine.MaxTurnTokens
+				}
+				if fc.Agents.MaxWorkers > 0 {
+					c.maxWorkers = fc.Agents.MaxWorkers
 				}
 				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
 					c.sessionsDir = v

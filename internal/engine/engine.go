@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"omni-harness/internal/board"
 	hcontext "omni-harness/internal/context"
 	"omni-harness/internal/provider"
 	"omni-harness/internal/session"
@@ -109,6 +110,15 @@ type Engine struct {
 // CLI from omni.md / ~/.omni-harness/instructions.md).
 func (e *Engine) SetInstructions(s string) { e.instructions = s }
 
+// boardSummary returns the kanban summary for the prompt ("" when empty).
+func boardSummary(workDir string) string {
+	b, err := board.Load(workDir)
+	if err != nil {
+		return ""
+	}
+	return b.Summary()
+}
+
 // SetSkillStore enables skills: the catalog joins the system prompt and a
 // load_skill tool is registered.
 func (e *Engine) SetSkillStore(s *tools.SkillStore) { e.skillStore = s }
@@ -138,6 +148,11 @@ func (e *Engine) RunWithListener(l Listener, ctx stdctx.Context, sess *session.S
 		catalog = e.skillStore.CatalogLines()
 	}
 	system := hcontext.SystemPrompt(e.Tools.Env().WorkDir, names(toolNames), catalog, e.instructions)
+	// board summary (v1.1 multi-agent): one line per open card, so the
+	// model can pick up work unprompted
+	if bs := boardSummary(e.Tools.Env().WorkDir); bs != "" {
+		system += "\n\n# Kanban board (open cards)\n\n" + bs + "\n\nWork cards with your board tools (board_list/board_add/board_move/board_note); move a card to review when its work is done."
+	}
 	turnOut := 0
 
 	for step := 0; step < e.Cfg.MaxSteps; step++ {

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"omni-harness/internal/board"
 	"omni-harness/internal/engine"
 	"omni-harness/internal/ipc"
 	"omni-harness/internal/provider"
@@ -40,12 +41,13 @@ import (
 // guards the maps and per-session fields — explicit critical sections
 // only, never nested (DECISIONS #21).
 type serveHandler struct {
-	mu     sync.Mutex
-	info   ipc.InitializeResult
-	cfg    cfg
-	ws     map[string]*wsState // by workspace name
-	active string              // active workspace name
-	sid2ws map[string]string   // session id → workspace name (routing)
+	mu      sync.Mutex
+	info    ipc.InitializeResult
+	cfg     cfg
+	ws      map[string]*wsState // by workspace name
+	active  string              // active workspace name
+	sid2ws  map[string]string   // session id → workspace name (routing)
+	workers int                 // running board workers (capped)
 
 	emitters []ipc.Emitter // every attached connection sees every stream
 }
@@ -613,6 +615,158 @@ func (h *serveHandler) UIToolsInfo() ipc.UIToolsPayload {
 	return payload
 }
 
+// ---- kanban board + workers (v1.1 multi-agent, docs/specs/board.md) ----
+
+// activeBoard loads the active workspace's board.
+func (h *serveHandler) activeBoard() (*board.Board, error) {
+	return board.Load(h.activeWS().path)
+}
+
+// boardSnapshot renders a board for the wire.
+func boardSnapshot(b *board.Board) ipc.BoardSnapshot {
+	snap := ipc.BoardSnapshot{Cards: []ipc.UICard{}}
+	for _, c := range b.Cards() {
+		snap.Cards = append(snap.Cards, ipc.UICard{
+			ID: c.ID, Title: c.Title, Column: c.Column, Session: c.Session, Agent: c.Agent, Notes: c.Notes,
+		})
+	}
+	return snap
+}
+
+// notifyBoardChanged broadcasts the refresh signal (board tool mutations
+// hook here via the engine env; handler mutations call it directly).
+func (h *serveHandler) notifyBoardChanged() {
+	h.emitTurn("", ipc.NotifyBoardUpdate, map[string]any{"workspace": h.active})
+}
+
+func (h *serveHandler) BoardGet() (ipc.BoardSnapshot, *ipc.RPCError) {
+	b, err := h.activeBoard()
+	if err != nil {
+		return ipc.BoardSnapshot{}, rpcInternal(err)
+	}
+	return boardSnapshot(b), nil
+}
+
+func (h *serveHandler) BoardAdd(title, column string) (ipc.BoardSnapshot, *ipc.RPCError) {
+	b, err := h.activeBoard()
+	if err != nil {
+		return ipc.BoardSnapshot{}, rpcInternal(err)
+	}
+	if _, err := b.Add(title, column); err != nil {
+		return ipc.BoardSnapshot{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
+	}
+	h.notifyBoardChanged()
+	return boardSnapshot(b), nil
+}
+
+func (h *serveHandler) BoardMove(id, column string) (ipc.BoardSnapshot, *ipc.RPCError) {
+	b, err := h.activeBoard()
+	if err != nil {
+		return ipc.BoardSnapshot{}, rpcInternal(err)
+	}
+	if err := b.Move(id, column); err != nil {
+		return ipc.BoardSnapshot{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
+	}
+	h.notifyBoardChanged()
+	return boardSnapshot(b), nil
+}
+
+// AgentStart spawns a detached worker session bound to a board card: the
+// card is claimed (column → in-progress), a session is created, and a turn
+// runs with worker instructions. Bounded by agents.max_workers.
+func (h *serveHandler) AgentStart(cardID string) (ipc.AgentStartResult, *ipc.RPCError) {
+	ws := h.activeWS()
+	b, err := board.Load(ws.path)
+	if err != nil {
+		return ipc.AgentStartResult{}, rpcInternal(err)
+	}
+	h.mu.Lock()
+	if h.workers >= h.cfg.maxWorkers {
+		h.mu.Unlock()
+		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf("worker cap reached (%d) — wait for a worker to finish or raise agents.max_workers", h.cfg.maxWorkers)}
+	}
+	h.mu.Unlock()
+
+	// claim BEFORE creating the session so double-spawns race on the board,
+	// not on sessions
+	workerName := fmt.Sprintf("worker-%d", time.Now().UnixNano()%10000)
+	if err := b.Claim(cardID, workerName, ""); err != nil {
+		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
+	}
+	// resolve the claimed card for instructions
+	var card board.Card
+	for _, c := range b.Cards() {
+		if c.ID == cardID {
+			card = c
+		}
+	}
+
+	s, err := session.Create(ws.sessionsDir)
+	if err != nil {
+		_ = b.Release(cardID)
+		return ipc.AgentStartResult{}, rpcInternal(err)
+	}
+	if err := b.Claim(cardID, workerName, s.ID); err != nil { // bind the session id
+		_ = s.Close()
+		return ipc.AgentStartResult{}, rpcInternal(err)
+	}
+
+	h.mu.Lock()
+	ws.open[s.ID] = &serveSession{sess: s}
+	h.sid2ws[s.ID] = ws.name
+	h.workers++
+	h.mu.Unlock()
+
+	notes := ""
+	if len(card.Notes) > 0 {
+		notes = "\nCard notes:\n  - " + strings.Join(card.Notes, "\n  - ")
+	}
+	prompt := fmt.Sprintf(
+		"You are worker %s on the kanban board. Your card:\n\n%s [%s] %s%s\n\n"+
+			"Do the work in this workspace with your normal tools. When the work is done, "+
+			"move the card with board_move {\"id\":%q,\"column\":\"review\"} and add a board_note "+
+			"summarizing what you did (files changed, how to verify). If you cannot finish, "+
+			"say why in a board_note and move the card back to todo instead.",
+		workerName, card.ID, card.Column, card.Title, notes, card.ID)
+
+	ctx, cancel := stdctx.WithCancel(stdctx.Background())
+	h.mu.Lock()
+	st := ws.open[s.ID]
+	st.activeCancel = cancel
+	st.activeRunning = true
+	st.turnStart = time.Now()
+	h.mu.Unlock()
+
+	// worker turn: detached (returns immediately); notifications stream via
+	// the session-tagged broadcast, the board refreshes on card changes
+	go func() {
+		runErr := ws.engine.RunWithListener(serveListener{h: h, sid: s.ID}, ctx, s, prompt)
+		h.mu.Lock()
+		st.activeRunning = false
+		st.activeCancel = nil
+		h.workers--
+		h.mu.Unlock()
+		outcome := ipc.TurnOutcome{SessionID: s.ID}
+		switch {
+		case runErr == nil:
+			outcome.Reason = "done"
+		case errors.Is(runErr, engine.ErrInterrupted):
+			outcome.Reason = "interrupted"
+		case errors.Is(runErr, engine.ErrMaxSteps):
+			outcome.Reason = "max_steps"
+		case errors.Is(runErr, engine.ErrTurnBudget):
+			outcome.Reason = "budget"
+		default:
+			outcome.Reason = "error"
+			outcome.Error = runErr.Error()
+			_ = b.Release(cardID) // failed workers release their claim
+		}
+		h.emitTurn(s.ID, ipc.NotifyTurnComplete, outcome)
+		h.notifyBoardChanged()
+	}()
+	return ipc.AgentStartResult{SessionID: s.ID, CardID: cardID}, nil
+}
+
 func (h *serveHandler) Snapshot(id string) (ipc.Snapshot, *ipc.RPCError) {
 	ws := h.wsFor(id)
 	h.mu.Lock()
@@ -809,6 +963,8 @@ func serveCmd(args []string) error {
 	h.activeWS().engine.Tools.Env().SetJobNotifier(func(jobID, chunk string) {
 		h.emitTurn("", ipc.NotifyJobOutput, map[string]any{"jobId": jobID, "chunk": chunk, "workspace": "default"})
 	})
+	// board tool mutations refresh every GUI board view
+	h.activeWS().engine.Tools.Env().SetBoardOnChange(h.notifyBoardChanged)
 	ctx, stop := signal.NotifyContext(stdctx.Background(), os.Interrupt)
 	defer stop()
 
