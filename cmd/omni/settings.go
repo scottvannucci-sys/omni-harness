@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"omni-harness/internal/ipc"
+	"omni-harness/internal/provider"
 )
 
 // fileConfigFromCfg mirrors a resolved cfg back into file form.
@@ -45,6 +46,22 @@ func fileConfigFromCfg(c cfg) fileConfig {
 	fc.Safety.MaxProcessMemoryMB = &mem
 	fc.SessionsDir = c.sessionsDir
 	fc.Projects = c.projects
+	if len(c.modelProfiles) > 0 {
+		fc.Models = map[string]struct {
+			Backend string `json:"backend"`
+			BaseURL string `json:"base_url"`
+			Model   string `json:"model"`
+			APIKey  string `json:"api_key,omitempty"`
+		}{}
+		for name, m := range c.modelProfiles {
+			fc.Models[name] = struct {
+				Backend string `json:"backend"`
+				BaseURL string `json:"base_url"`
+				Model   string `json:"model"`
+				APIKey  string `json:"api_key,omitempty"`
+			}{m.Backend, m.BaseURL, m.Model, m.APIKey}
+		}
+	}
 	if len(c.mcpServers) > 0 {
 		fc.MCP = map[string]struct {
 			Command  string            `json:"command"`
@@ -117,6 +134,7 @@ func (h *serveHandler) SettingsGet() (ipc.SettingsSnapshot, *ipc.RPCError) {
 	}
 	payload := h.UIToolsInfo()
 	snap.Projects = payload.Projects
+	snap.Profiles = h.modelProfilesSnapshot()
 	for name, sc := range c.mcpServers {
 		count := 0
 		for _, t := range payload.Tools {
@@ -204,6 +222,117 @@ func (h *serveHandler) SetMCPSampling(name string, on bool) (ipc.SettingsSetResu
 	return ipc.SettingsSetResult{OK: true, Note: "applies to newly built workspaces and after restart"}, nil
 }
 
+// modelProfilesSnapshot renders the saved model presets with Active
+// detection (a profile is active when it matches the live provider fields).
+func (h *serveHandler) modelProfilesSnapshot() []ipc.UIModelProfile {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := []ipc.UIModelProfile{}
+	for name, m := range h.cfg.modelProfiles {
+		active := m.BaseURL == h.cfg.BaseURL && m.Model == h.cfg.Model
+		out = append(out, ipc.UIModelProfile{
+			Name: name, Backend: m.Backend, BaseURL: m.BaseURL, Model: m.Model,
+			APIKeySet: m.APIKey != "", Active: active,
+		})
+	}
+	return out
+}
+
+// AddModelProfile saves a named endpoint+model preset (persisted). The API
+// key is stored in the config file (like provider.api_key) and never sent
+// back to the GUI.
+func (h *serveHandler) AddModelProfile(name, backend, baseURL, model, apiKey string) (ipc.SettingsSetResult, *ipc.RPCError) {
+	name = strings.TrimSpace(name)
+	baseURL = strings.TrimSpace(baseURL)
+	model = strings.TrimSpace(model)
+	if name == "" || baseURL == "" || model == "" {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "name, baseURL and model are required"}
+	}
+	if backend == "" {
+		backend = "openai"
+	}
+	if backend != "openai" && backend != "ollama" {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "backend must be openai or ollama"}
+	}
+	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "baseURL must be http(s)"}
+	}
+	h.mu.Lock()
+	if _, exists := h.cfg.modelProfiles[name]; exists {
+		h.mu.Unlock()
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "model profile " + name + " already exists"}
+	}
+	if h.cfg.modelProfiles == nil {
+		h.cfg.modelProfiles = map[string]modelProfile{}
+	}
+	h.cfg.modelProfiles[name] = modelProfile{Backend: backend, BaseURL: baseURL, Model: model, APIKey: apiKey}
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("saved for this session, but persisting failed: %v", saveErr))
+	}
+	return ipc.SettingsSetResult{OK: true, Note: "switch to it from the model picker"}, nil
+}
+
+// RemoveModelProfile deletes a preset (the live provider is untouched).
+func (h *serveHandler) RemoveModelProfile(name string) (ipc.SettingsSetResult, *ipc.RPCError) {
+	h.mu.Lock()
+	if _, exists := h.cfg.modelProfiles[name]; !exists {
+		h.mu.Unlock()
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "unknown model profile " + name}
+	}
+	delete(h.cfg.modelProfiles, name)
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("removed for this session, but persisting failed: %v", saveErr))
+	}
+	return ipc.SettingsSetResult{OK: true}, nil
+}
+
+// UseModelProfile switches the live provider to a saved preset: applies to
+// every workspace engine immediately and persists the provider section.
+// The endpoint is probed first (model discovery) so an unreachable preset
+// is rejected before engines are touched.
+func (h *serveHandler) UseModelProfile(name string) (ipc.SettingsSetResult, *ipc.RPCError) {
+	h.mu.Lock()
+	m, ok := h.cfg.modelProfiles[name]
+	h.mu.Unlock()
+	if !ok {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "unknown model profile " + name}
+	}
+	probe := listModels(cfg{Backend: m.Backend, OpenAIConfig: provider.OpenAIConfig{BaseURL: m.BaseURL, APIKey: m.APIKey, Model: m.Model}})
+	if probe == nil {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: "endpoint " + m.BaseURL + " is unreachable (no models listed) — nothing was switched"}
+	}
+	return h.applyProvider(m.Backend, m.BaseURL, m.Model, m.APIKey)
+}
+
+// applyProvider swaps the live provider on every workspace engine and
+// persists the provider section (shared by SetModels and UseModelProfile).
+func (h *serveHandler) applyProvider(backend, baseURL, model, apiKey string) (ipc.SettingsSetResult, *ipc.RPCError) {
+	h.mu.Lock()
+	h.cfg.Backend = backend
+	h.cfg.BaseURL = baseURL
+	h.cfg.Model = model
+	h.cfg.APIKey = apiKey
+	nc := h.cfg
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("switched for this session, but persisting failed: %v", saveErr))
+	}
+	h.mu.Lock()
+	for _, ws := range h.ws {
+		ws.engine.Provider = newProvider(nc)
+		if ws.engine.ContextWindow() == 0 {
+			ws.engine.SetContextWindow(discoverContextWindow(nc), nc.reserveOutput)
+		}
+	}
+	h.mu.Unlock()
+	return ipc.SettingsSetResult{OK: true, Note: "model switched live on all workspaces"}, nil
+}
+
 // SetModels switches provider endpoint/model live: the config persists and
 // every workspace engine gets a fresh provider. Running turns finish on
 // the old provider.
@@ -217,24 +346,9 @@ func (h *serveHandler) SetModels(baseURL, model string) (ipc.SettingsSetResult, 
 		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "baseURL must be http(s)"}
 	}
 	h.mu.Lock()
-	h.cfg.BaseURL = baseURL
-	h.cfg.Model = model
-	nc := h.cfg
-	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	apiKey := h.cfg.APIKey
 	h.mu.Unlock()
-	if saveErr != nil {
-		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("switched for this session, but persisting failed: %v", saveErr))
-	}
-	// live-apply: swap every workspace engine's provider
-	h.mu.Lock()
-	for _, ws := range h.ws {
-		ws.engine.Provider = newProvider(nc)
-		if ws.engine.ContextWindow() == 0 {
-			ws.engine.SetContextWindow(discoverContextWindow(nc), nc.reserveOutput)
-		}
-	}
-	h.mu.Unlock()
-	return ipc.SettingsSetResult{OK: true, Note: "model switched live on all workspaces"}, nil
+	return h.applyProvider("openai", baseURL, model, apiKey)
 }
 
 func mustConfigPath() string {

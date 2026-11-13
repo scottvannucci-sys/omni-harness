@@ -162,3 +162,66 @@ func TestSettingsTypesJSONShape(t *testing.T) {
 		t.Fatalf("unexpected shape: %s", b)
 	}
 }
+
+func TestModelProfileCRUDAndPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	orig := configFilePathFn
+	configFilePathFn = func() (string, error) { return path, nil }
+	t.Cleanup(func() { configFilePathFn = orig })
+
+	h, _ := testServeHandler(t, nil)
+	if _, rpcErr := h.AddModelProfile("", "http://x/v1", "m", "", ""); rpcErr == nil {
+		t.Fatal("empty name must fail")
+	}
+	if _, rpcErr := h.AddModelProfile("p1", "redis", "http://x/v1", "m", ""); rpcErr == nil {
+		t.Fatal("bad backend must fail")
+	}
+	if _, rpcErr := h.AddModelProfile("p1", "ftp://x", "m", "", ""); rpcErr == nil {
+		t.Fatal("non-http baseURL must fail")
+	}
+	res, rpcErr := h.AddModelProfile("p1", "openai", "http://x/v1", "model-a", "sk-test")
+	if rpcErr != nil || !res.OK {
+		t.Fatalf("add failed: %v", rpcErr)
+	}
+	b, _ := os.ReadFile(path)
+	if !strings.Contains(string(b), `"model-a"`) || !strings.Contains(string(b), `"sk-test"`) {
+		t.Fatalf("profile not persisted: %s", b)
+	}
+	if _, rpcErr := h.AddModelProfile("p1", "openai", "http://x/v1", "m2", ""); rpcErr == nil {
+		t.Fatal("duplicate name must fail")
+	}
+	snap, _ := h.SettingsGet()
+	if len(snap.Profiles) != 1 || snap.Profiles[0].Name != "p1" || !snap.Profiles[0].APIKeySet {
+		t.Fatalf("profiles wrong: %+v", snap.Profiles)
+	}
+	// active detection: matches current provider only when both fields match
+	if snap.Profiles[0].Active {
+		t.Fatal("p1 must not be active (different endpoint/model)")
+	}
+	if _, rpcErr := h.RemoveModelProfile("p1"); rpcErr != nil {
+		t.Fatalf("remove failed: %v", rpcErr)
+	}
+	if _, rpcErr := h.RemoveModelProfile("p1"); rpcErr == nil {
+		t.Fatal("removing twice must fail")
+	}
+}
+
+func TestUseModelProfileRejectsUnreachableEndpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	orig := configFilePathFn
+	configFilePathFn = func() (string, error) { return path, nil }
+	t.Cleanup(func() { configFilePathFn = orig })
+
+	h, _ := testServeHandler(t, nil)
+	h.mu.Lock()
+	h.cfg.modelProfiles = map[string]modelProfile{
+		"dead": {Backend: "openai", BaseURL: "http://127.0.0.1:1/v1", Model: "x"},
+	}
+	h.mu.Unlock()
+	if _, rpcErr := h.UseModelProfile("dead"); rpcErr == nil || !strings.Contains(rpcErr.Message, "unreachable") {
+		t.Fatalf("unreachable profile must be rejected before engines are touched: %v", rpcErr)
+	}
+	if _, rpcErr := h.UseModelProfile("nope"); rpcErr == nil {
+		t.Fatal("unknown profile must fail")
+	}
+}

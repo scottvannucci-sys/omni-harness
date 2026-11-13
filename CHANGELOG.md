@@ -5,6 +5,14 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Saved model profiles + quick switcher** — define multiple endpoint+model
+  presets in the GUI (`"models"` in config: name → backend/base_url/model/
+  optional api key), switch between them from a **dropdown in the topbar**
+  or the Model tab (Use/Remove, active badge, keys stored but never echoed
+  back). Switching is **probed first** (unreachable endpoints are rejected
+  before engines are touched), applied **live to every workspace engine**,
+  and persisted; the active preset is detected by matching the provider
+  fields, so existing configs without `models` keep working unchanged.
 - **GUI settings menu** — a gear button in the sidebar opens a tabbed modal:
   **Model** (picker populated by live model discovery from the endpoint's
   `/models`, base-URL field, live apply across all workspace engines),

@@ -61,6 +61,9 @@ const indexHTML = `<!doctype html>
   #topbar { display:flex; align-items:center; gap:12px; padding:10px 18px;
     border-bottom:1px solid var(--line); color:var(--dim); font-size:12px; }
   #hdr { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #modelSel { background:var(--panel); border:1px solid var(--line); border-radius:8px;
+    color:var(--text); font:12px ui-monospace,Consolas,monospace; padding:2px 6px; cursor:pointer;
+    max-width:220px; flex:none; }
   .meterwrap { margin-left:auto; width:140px; height:6px; background:var(--panel);
     border-radius:4px; overflow:hidden; flex:none; }
   #meter { display:block; height:100%; width:0; background:var(--accent); border-radius:4px;
@@ -165,6 +168,7 @@ const indexHTML = `<!doctype html>
   <main id="main">
     <div id="topbar">
       <span id="hdr">omni — connecting…</span>
+      <select id="modelSel" title="switch model (saved presets)"></select>
       <span class="meterwrap"><span id="meter"></span></span>
       <span id="tokrate"></span>
     </div>
@@ -201,6 +205,7 @@ const hdr = document.getElementById('hdr'), modelChip = document.getElementById(
       meter = document.getElementById('meter'), tokrate = document.getElementById('tokrate'),
       banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
       form = document.getElementById('f'), input = document.getElementById('in'),
+      modelSel = document.getElementById('modelSel'),
       openList = document.getElementById('openList'), recentList = document.getElementById('recentList'),
       toolsList = document.getElementById('toolsList'), mcpList = document.getElementById('mcpList'),
       projList = document.getElementById('projList'),
@@ -483,6 +488,7 @@ async function boot() {
     footText.textContent = 'omni v' + (init.version || '?') + ' @ ' + (init.baseUrl || '').replace(/^https?:\/\//, '');
     renderSidebar();
     renderRecent();
+    refreshModelSel();
     const sessions = (await rpc('session.list', {})).sessions || [];
     if (sessions.length) await switchSession(sessions[0].id);
     else await newSession();
@@ -595,6 +601,58 @@ function renderSettings() {
 
 function renderGeneral() {
   const p = document.getElementById('paneGeneral'); p.innerHTML = '';
+  // ── saved model presets (switch between endpoints/models) ──
+  p.appendChild(el('div', 'mdh', 'Saved models'));
+  for (const pr of (S.profiles || [])) {
+    const r = el('div', 'mrow');
+    const nm = el('span', 'grow'); nm.textContent = pr.name + (pr.active ? '  ✓' : '');
+    const sub = el('span', 'sub'); sub.textContent = pr.model + ' @ ' + pr.baseUrl + (pr.apiKeySet ? ' · key set' : '');
+    nm.appendChild(document.createElement('br')); nm.appendChild(sub);
+    r.appendChild(nm);
+    if (!pr.active) {
+      const use = el('button', 'mbtn', 'use');
+      use.onclick = async () => {
+        note('switching to ' + pr.name + '…');
+        try {
+          const res = await rpc('settings.useModelProfile', {name: pr.name});
+          note(res.note || 'switched'); S = await rpc('settings.get', {});
+          renderSettings(); refreshModelSel();
+          modelChip.textContent = S.model;
+          row('▸', 'model switched to ' + pr.name + ' (' + S.model + ' @ ' + S.baseUrl + ')', 'dim');
+        } catch (e) { note('failed: ' + e.message); }
+      };
+      r.appendChild(use);
+    } else {
+      r.appendChild(el('span', 'badge m', 'active'));
+    }
+    const rm = el('button', 'mbtn danger', 'remove');
+    rm.onclick = async () => {
+      try { await rpc('settings.removeModelProfile', {name: pr.name}); await openSettingsRefresh(); refreshModelSel(); }
+      catch (e) { note('failed: ' + e.message); }
+    };
+    r.appendChild(rm);
+    p.appendChild(r);
+  }
+  const addp = el('div', 'mrow');
+  const pn = el('input', 'minput'); pn.placeholder = 'name'; pn.style.width = '110px';
+  const pb = el('select', 'minput');
+  for (const [val, label] of [['openai', 'openai-dialect'], ['ollama', 'ollama']]) {
+    const o = el('option', null, label); o.value = val; pb.appendChild(o);
+  }
+  const pu = el('input', 'minput'); pu.placeholder = 'base url'; pu.style.width = '190px';
+  const pm = el('input', 'minput'); pm.placeholder = 'model id'; pm.style.width = '150px';
+  const pk = el('input', 'minput'); pk.placeholder = 'api key (optional)'; pk.type = 'password'; pk.style.width = '120px';
+  const pbtn = el('button', 'mbtn primary', 'save');
+  pbtn.onclick = async () => {
+    note('saving…');
+    try {
+      const res = await rpc('settings.addModelProfile', {name: pn.value, backend: pb.value, baseUrl: pu.value, model: pm.value, apiKey: pk.value});
+      note(res.note || 'saved'); pk.value = ''; await openSettingsRefresh(); refreshModelSel();
+    } catch (e) { note('failed: ' + e.message); }
+  };
+  addp.appendChild(pn); addp.appendChild(pb); addp.appendChild(pu); addp.appendChild(pm); addp.appendChild(pk); addp.appendChild(pbtn);
+  p.appendChild(addp);
+  p.appendChild(el('div', 'mdh', 'Quick switch on ' + S.baseUrl));
   const r1 = el('div', 'mrow');
   r1.appendChild(el('span', null, 'Model'));
   const sel = el('select', 'minput'); sel.style.flex = '1';
@@ -622,9 +680,39 @@ function renderGeneral() {
   };
   r3.appendChild(apply); p.appendChild(r3);
   if (!S.models || !S.models.length) {
-    p.appendChild(el('div', 'mnote', 'model discovery returned nothing — type-free switch still works: pick stays on the current model'));
+    p.appendChild(el('div', 'mnote', 'model discovery returned nothing — saved profiles and typed switches still work'));
   }
 }
+
+// refreshModelSel fills the topbar dropdown with saved presets (current
+// endpoint+model appears as the active entry even with no profile saved).
+async function refreshModelSel() {
+  try {
+    S = await rpc('settings.get', {});
+    modelSel.innerHTML = '';
+    const cur = el('option', null, S.model + ' (current)'); cur.value = '__current__'; modelSel.appendChild(cur);
+    for (const pr of (S.profiles || [])) {
+      if (pr.active) continue;
+      const o = el('option', null, pr.name); o.value = pr.name; modelSel.appendChild(o);
+    }
+    modelSel.style.display = (S.profiles && S.profiles.some(pr => !pr.active)) ? '' : 'none';
+  } catch {}
+}
+modelSel.onchange = async () => {
+  const name = modelSel.value;
+  if (name === '__current__') return;
+  row('▸', 'switching model to ' + name + '…', 'dim');
+  try {
+    const res = await rpc('settings.useModelProfile', {name});
+    row('▸', res.note || 'switched', 'dim');
+    S = await rpc('settings.get', {});
+    modelChip.textContent = S.model;
+    await refreshModelSel();
+  } catch (e) {
+    row('▸', 'model switch failed: ' + e.message, 'err');
+    await refreshModelSel(); // revert the dropdown
+  }
+};
 
 function renderProjects() {
   const p = document.getElementById('paneProjects'); p.innerHTML = '';

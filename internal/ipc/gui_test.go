@@ -44,7 +44,7 @@ func TestRenderIndexWithoutCapabilityDefaults(t *testing.T) {
 }
 
 func TestGUIShellMarkup(t *testing.T) {
-	for _, want := range []string{`id="side"`, `id="openList"`, `id="recentList"`, `id="toolsList"`, `id="mcpList"`, `class="meterwrap"`, `mdToHtml`, `id="modalWrap"`, `gearBtn`, `gearTop`, `id="sideScroll"`, `paneGeneral`, `settings.get`, `row.you`, `row.ai`, `omni v`} {
+	for _, want := range []string{`id="side"`, `id="openList"`, `id="recentList"`, `id="toolsList"`, `id="mcpList"`, `class="meterwrap"`, `mdToHtml`, `id="modalWrap"`, `gearBtn`, `gearTop`, `id="sideScroll"`, `paneGeneral`, `settings.get`, `row.you`, `row.ai`, `omni v`, `id="modelSel"`, `settings.useModelProfile`, `settings.addModelProfile`} {
 		if !strings.Contains(indexHTML, want) {
 			t.Errorf("GUI shell missing %s", want)
 		}

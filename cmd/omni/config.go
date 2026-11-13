@@ -42,7 +42,13 @@ type fileConfig struct {
 	} `json:"safety"`
 	SessionsDir string            `json:"sessions_dir"`
 	Projects    map[string]string `json:"projects"` // name → absolute workspace path (v1.1)
-	MCP         map[string]struct {
+	Models      map[string]struct {
+		Backend string `json:"backend"` // "openai" | "ollama"
+		BaseURL string `json:"base_url"`
+		Model   string `json:"model"`
+		APIKey  string `json:"api_key,omitempty"`
+	} `json:"models"` // named model presets (v1.1); the active one is provider.*
+	MCP map[string]struct {
 		Command  string            `json:"command"`
 		Args     []string          `json:"args,omitempty"`
 		Env      map[string]string `json:"env,omitempty"`
@@ -75,7 +81,16 @@ type cfg struct {
 	subagents             bool // task tool enabled (v0.6); default true
 	maxTurnTokens         int  // per-turn output budget (0 = unlimited)
 	mcpServers            map[string]mcpServerConfig
-	projects              map[string]string // named workspaces (v1.1)
+	projects              map[string]string       // named workspaces (v1.1)
+	modelProfiles         map[string]modelProfile // named model presets (v1.1)
+}
+
+// modelProfile is one saved endpoint+model preset.
+type modelProfile struct {
+	Backend string
+	BaseURL string
+	Model   string
+	APIKey  string
 }
 
 func configFilePath() (string, error) {
@@ -174,6 +189,19 @@ func loadConfig() cfg {
 						}
 						c.projects[name] = abs
 					}
+				}
+				for name, m := range fc.Models {
+					if m.BaseURL == "" || m.Model == "" {
+						continue
+					}
+					backend := m.Backend
+					if backend == "" {
+						backend = "openai"
+					}
+					if c.modelProfiles == nil {
+						c.modelProfiles = map[string]modelProfile{}
+					}
+					c.modelProfiles[name] = modelProfile{Backend: backend, BaseURL: m.BaseURL, Model: m.Model, APIKey: m.APIKey}
 				}
 				if fc.Engine.Subagents != nil {
 					c.subagents = *fc.Engine.Subagents

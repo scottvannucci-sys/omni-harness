@@ -439,6 +439,58 @@ func (s *Server) dispatch(req *Request) {
 			return
 		}
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.addModelProfile":
+		var p struct {
+			Name    string `json:"name"`
+			Backend string `json:"backend"`
+			BaseURL string `json:"baseUrl"`
+			Model   string `json:"model"`
+			APIKey  string `json:"apiKey"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name, baseUrl and model required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			AddModelProfile(string, string, string, string, string) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.AddModelProfile(p.Name, p.Backend, p.BaseURL, p.Model, p.APIKey)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.removeModelProfile":
+		var p struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.Name == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			RemoveModelProfile(string) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.RemoveModelProfile(p.Name)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.useModelProfile":
+		var p struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.Name == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			UseModelProfile(string) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.UseModelProfile(p.Name)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
 	default:
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method: " + req.Method})
 	}
@@ -481,6 +533,7 @@ type SettingsSnapshot struct {
 	APIKeySet     bool                `json:"apiKeySet"`
 	Model         string              `json:"model"`
 	Models        []string            `json:"models"`
+	Profiles      []UIModelProfile    `json:"profiles"`
 	Projects      []UIProject         `json:"projects"`
 	MCP           []UIMCPServerDetail `json:"mcp"`
 	Sandbox       bool                `json:"sandbox"`
@@ -488,6 +541,16 @@ type SettingsSnapshot struct {
 	AllowReadonly bool                `json:"allowReadonly"`
 	ReviewEdits   bool                `json:"reviewEdits"`
 	MaxTurnTokens int                 `json:"maxTurnTokens"`
+}
+
+// UIModelProfile is one saved model preset in the picker.
+type UIModelProfile struct {
+	Name      string `json:"name"`
+	Backend   string `json:"backend"`
+	BaseURL   string `json:"baseUrl"`
+	Model     string `json:"model"`
+	APIKeySet bool   `json:"apiKeySet"`
+	Active    bool   `json:"active"`
 }
 
 type SettingsSetResult struct {
