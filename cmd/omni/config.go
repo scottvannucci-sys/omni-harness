@@ -33,7 +33,8 @@ type fileConfig struct {
 		ShowReasoning bool `json:"show_reasoning"`
 	} `json:"ui"`
 	Agents struct {
-		MaxWorkers int `json:"max_workers"` // concurrent board workers (v1.1)
+		MaxWorkers int  `json:"max_workers"` // concurrent board workers (v1.1)
+		AutoPickup bool `json:"auto_pickup"` // workers claim new todo cards automatically (v1.1)
 	} `json:"agents"`
 	Safety struct {
 		CommandDenyPatterns  []string `json:"command_deny_patterns"`
@@ -83,6 +84,7 @@ type cfg struct {
 	sandboxMemMB          int  // per-process memory cap; default 2048 (0 = none)
 	subagents             bool // task tool enabled (v0.6); default true
 	maxWorkers            int  // concurrent board workers (v1.1); default 3
+	autoPickup            bool // workers auto-claim new todo cards (v1.1); default false
 	maxTurnTokens         int  // per-turn output budget (0 = unlimited)
 	mcpServers            map[string]mcpServerConfig
 	projects              map[string]string       // named workspaces (v1.1)
@@ -217,6 +219,9 @@ func loadConfig() cfg {
 				if fc.Agents.MaxWorkers > 0 {
 					c.maxWorkers = fc.Agents.MaxWorkers
 				}
+				if fc.Agents.AutoPickup {
+					c.autoPickup = true
+				}
 				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
 					c.sessionsDir = v
 				}
@@ -290,6 +295,9 @@ func loadConfig() cfg {
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_SANDBOX")); v == "0" || strings.EqualFold(v, "false") {
 		c.sandbox = false
+	}
+	if v := strings.TrimSpace(os.Getenv("OMNI_AUTO_PICKUP")); v == "1" || strings.EqualFold(v, "true") {
+		c.autoPickup = true
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_MAX_TURN_TOKENS")); v != "" {
 		var n int

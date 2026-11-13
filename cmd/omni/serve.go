@@ -41,13 +41,14 @@ import (
 // guards the maps and per-session fields — explicit critical sections
 // only, never nested (DECISIONS #21).
 type serveHandler struct {
-	mu      sync.Mutex
-	info    ipc.InitializeResult
-	cfg     cfg
-	ws      map[string]*wsState // by workspace name
-	active  string              // active workspace name
-	sid2ws  map[string]string   // session id → workspace name (routing)
-	workers int                 // running board workers (capped)
+	mu          sync.Mutex
+	info        ipc.InitializeResult
+	cfg         cfg
+	ws          map[string]*wsState // by workspace name
+	active      string              // active workspace name
+	sid2ws      map[string]string   // session id → workspace name (routing)
+	workers     int                 // running board workers (capped)
+	dispatching bool                // auto-pickup dispatch in progress
 
 	emitters []ipc.Emitter // every attached connection sees every stream
 }
@@ -144,6 +145,13 @@ func (h *serveHandler) ensureWorkspace(name string) (*wsState, error) {
 	// workspace-scoped but session-less)
 	eng.Tools.Env().SetJobNotifier(func(jobID, chunk string) {
 		h.emitTurn("", ipc.NotifyJobOutput, map[string]any{"jobId": jobID, "chunk": chunk, "workspace": name})
+	})
+	// board tool mutations refresh GUIs and feed auto-pickup in every
+	// workspace (the dispatch label uses the active workspace; the refresh
+	// signal is what matters)
+	eng.Tools.Env().SetBoardOnChange(func() {
+		h.notifyBoardChanged()
+		h.maybeDispatch()
 	})
 	ws := &wsState{
 		name:        name,
@@ -656,6 +664,7 @@ func (h *serveHandler) BoardAdd(title, column string) (ipc.BoardSnapshot, *ipc.R
 		return ipc.BoardSnapshot{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
 	}
 	h.notifyBoardChanged()
+	h.maybeDispatch() // auto-pickup: a new todo card may start a worker
 	return boardSnapshot(b), nil
 }
 
@@ -668,6 +677,7 @@ func (h *serveHandler) BoardMove(id, column string) (ipc.BoardSnapshot, *ipc.RPC
 		return ipc.BoardSnapshot{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
 	}
 	h.notifyBoardChanged()
+	h.maybeDispatch() // auto-pickup: a card moved to todo may start a worker
 	return boardSnapshot(b), nil
 }
 
@@ -675,6 +685,14 @@ func (h *serveHandler) BoardMove(id, column string) (ipc.BoardSnapshot, *ipc.RPC
 // card is claimed (column → in-progress), a session is created, and a turn
 // runs with worker instructions. Bounded by agents.max_workers.
 func (h *serveHandler) AgentStart(cardID string) (ipc.AgentStartResult, *ipc.RPCError) {
+	return h.startWorker(cardID)
+}
+
+// startWorker is the spawn path shared by the GUI/IPC and the auto-pickup
+// dispatcher. The worker slot is reserved atomically up front (then
+// released on every failure path) so concurrent dispatchers cannot
+// over-spawn past the cap.
+func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RPCError) {
 	ws := h.activeWS()
 	b, err := board.Load(ws.path)
 	if err != nil {
@@ -685,12 +703,19 @@ func (h *serveHandler) AgentStart(cardID string) (ipc.AgentStartResult, *ipc.RPC
 		h.mu.Unlock()
 		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf("worker cap reached (%d) — wait for a worker to finish or raise agents.max_workers", h.cfg.maxWorkers)}
 	}
+	h.workers++ // reserve; released on every path below
 	h.mu.Unlock()
+	releaseSlot := func() {
+		h.mu.Lock()
+		h.workers--
+		h.mu.Unlock()
+	}
 
 	// claim BEFORE creating the session so double-spawns race on the board,
 	// not on sessions
 	workerName := fmt.Sprintf("worker-%d", time.Now().UnixNano()%10000)
 	if err := b.Claim(cardID, workerName, ""); err != nil {
+		releaseSlot()
 		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
 	}
 	// resolve the claimed card for instructions
@@ -704,18 +729,14 @@ func (h *serveHandler) AgentStart(cardID string) (ipc.AgentStartResult, *ipc.RPC
 	s, err := session.Create(ws.sessionsDir)
 	if err != nil {
 		_ = b.Release(cardID)
+		releaseSlot()
 		return ipc.AgentStartResult{}, rpcInternal(err)
 	}
 	if err := b.Claim(cardID, workerName, s.ID); err != nil { // bind the session id
 		_ = s.Close()
+		releaseSlot()
 		return ipc.AgentStartResult{}, rpcInternal(err)
 	}
-
-	h.mu.Lock()
-	ws.open[s.ID] = &serveSession{sess: s}
-	h.sid2ws[s.ID] = ws.name
-	h.workers++
-	h.mu.Unlock()
 
 	notes := ""
 	if len(card.Notes) > 0 {
@@ -731,10 +752,8 @@ func (h *serveHandler) AgentStart(cardID string) (ipc.AgentStartResult, *ipc.RPC
 
 	ctx, cancel := stdctx.WithCancel(stdctx.Background())
 	h.mu.Lock()
-	st := ws.open[s.ID]
-	st.activeCancel = cancel
-	st.activeRunning = true
-	st.turnStart = time.Now()
+	ws.open[s.ID] = &serveSession{sess: s, activeCancel: cancel, activeRunning: true, turnStart: time.Now()}
+	h.sid2ws[s.ID] = ws.name
 	h.mu.Unlock()
 
 	// worker turn: detached (returns immediately); notifications stream via
@@ -742,8 +761,10 @@ func (h *serveHandler) AgentStart(cardID string) (ipc.AgentStartResult, *ipc.RPC
 	go func() {
 		runErr := ws.engine.RunWithListener(serveListener{h: h, sid: s.ID}, ctx, s, prompt)
 		h.mu.Lock()
-		st.activeRunning = false
-		st.activeCancel = nil
+		if st := ws.open[s.ID]; st != nil {
+			st.activeRunning = false
+			st.activeCancel = nil
+		}
 		h.workers--
 		h.mu.Unlock()
 		outcome := ipc.TurnOutcome{SessionID: s.ID}
@@ -759,12 +780,53 @@ func (h *serveHandler) AgentStart(cardID string) (ipc.AgentStartResult, *ipc.RPC
 		default:
 			outcome.Reason = "error"
 			outcome.Error = runErr.Error()
-			_ = b.Release(cardID) // failed workers release their claim
+			// failed workers release their claim; the card STAYS in
+			// in-progress unclaimed — the dispatcher only picks todo cards,
+			// so a repeatedly failing card never auto-retry-loops
+			_ = b.Release(cardID)
 		}
 		h.emitTurn(s.ID, ipc.NotifyTurnComplete, outcome)
 		h.notifyBoardChanged()
+		h.maybeDispatch() // a freed slot may let the next card start
 	}()
 	return ipc.AgentStartResult{SessionID: s.ID, CardID: cardID}, nil
+}
+
+// maybeDispatch auto-starts workers on unclaimed todo cards while capacity
+// remains (agents.auto_pickup). Serialized so concurrent triggers cannot
+// over-spawn; claim races degrade to a skipped card.
+func (h *serveHandler) maybeDispatch() {
+	h.mu.Lock()
+	auto, ws := h.cfg.autoPickup, h.ws[h.active]
+	dispatching := h.dispatching
+	h.dispatching = true
+	h.mu.Unlock()
+	if !auto || dispatching || ws == nil {
+		return
+	}
+	defer func() {
+		h.mu.Lock()
+		h.dispatching = false
+		h.mu.Unlock()
+	}()
+	b, err := board.Load(ws.path)
+	if err != nil {
+		return
+	}
+	for _, c := range b.Cards() { // oldest first
+		h.mu.Lock()
+		room := h.workers < h.cfg.maxWorkers
+		h.mu.Unlock()
+		if !room {
+			return
+		}
+		if c.Column != "todo" || c.Agent != "" {
+			continue // backlog waits for a human; claimed cards are busy
+		}
+		if _, rpcErr := h.startWorker(c.ID); rpcErr != nil {
+			return // cap hit or claim race: this round is done
+		}
+	}
 }
 
 func (h *serveHandler) Snapshot(id string) (ipc.Snapshot, *ipc.RPCError) {
@@ -963,8 +1025,19 @@ func serveCmd(args []string) error {
 	h.activeWS().engine.Tools.Env().SetJobNotifier(func(jobID, chunk string) {
 		h.emitTurn("", ipc.NotifyJobOutput, map[string]any{"jobId": jobID, "chunk": chunk, "workspace": "default"})
 	})
-	// board tool mutations refresh every GUI board view
-	h.activeWS().engine.Tools.Env().SetBoardOnChange(h.notifyBoardChanged)
+	// board tool mutations refresh every GUI board view AND feed the
+	// auto-pickup dispatcher
+	h.activeWS().engine.Tools.Env().SetBoardOnChange(func() {
+		h.notifyBoardChanged()
+		h.maybeDispatch()
+	})
+	// auto-pickup: drain pre-existing todo cards at boot (opt-in)
+	if c.autoPickup {
+		go func() {
+			time.Sleep(2 * time.Second)
+			h.maybeDispatch()
+		}()
+	}
 	ctx, stop := signal.NotifyContext(stdctx.Background(), os.Interrupt)
 	defer stop()
 
