@@ -19,7 +19,7 @@ import (
 	"omni-harness/internal/tools"
 )
 
-const omniVersion = "1.0.0-rc1"
+const omniVersion = "1.1.0"
 
 func versionCmd(args []string) error {
 	fmt.Printf("omni %s (protocol v%d)\n", omniVersion, ipc.ProtocolVersion)

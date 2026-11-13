@@ -92,7 +92,7 @@ func newServeHandler(c cfg) (*serveHandler, error) {
 	h.info = ipc.InitializeResult{
 		Protocol:      ipc.ProtocolVersion,
 		Server:        "omni",
-		Version:       "0.3.0",
+		Version:       omniVersion,
 		Model:         c.Model,
 		BaseURL:       c.BaseURL,
 		ContextWindow: c.contextWindow,

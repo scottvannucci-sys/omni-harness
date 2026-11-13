@@ -69,6 +69,9 @@ const indexHTML = `<!doctype html>
   .logview { display:none; max-width:860px; margin:0 auto; padding:0 24px; }
   .logview.active { display:block; }
   .row { margin:4px 0; white-space:pre-wrap; word-break:break-word; }
+  .row.you { color:#c9d4ff; background:rgba(124,140,255,.08); border-left:3px solid var(--accent);
+    padding:7px 12px; border-radius:8px; margin:8px 0; }
+  .row.ai { border-left:3px solid #33333e; padding:7px 12px; border-radius:8px; margin:8px 0; }
   .pref { font-family:ui-monospace,Consolas,monospace; font-size:12px; color:var(--dim); }
   .row.ok { color:var(--ok); } .row.warn { color:var(--warn); } .row.err { color:var(--err); }
   .row.dim { color:var(--dim); font-size:13px; }
@@ -353,10 +356,15 @@ function row(prefix, text, cls, sid) {
   if (sid === undefined) sid = activeSid;
   const v = viewOf(sid);
   const d = document.createElement('div'); d.className = 'row';
+  // turn speaker into visual identity: your words are accent-tinted,
+  // omni's are neutral with a border (readability, v1.1)
+  const who = prefix.trim();
+  if (who === 'you') d.className += ' you';
+  else if (who === 'omni') d.className += ' ai';
   const p = document.createElement('span'); p.className = 'pref'; p.textContent = prefix.padStart(9) + ' ';
   const t = document.createElement('span'); if (cls) t.className = cls;
   // assistant text renders as markdown; everything else stays plain
-  if (prefix.trim() === 'omni' && !cls) t.innerHTML = mdToHtml(text);
+  if (who === 'omni' && !cls) t.innerHTML = mdToHtml(text);
   else t.textContent = text;
   d.appendChild(p); d.appendChild(t); v.el.appendChild(d);
   if (sid === activeSid) scrollBottom(v);
@@ -365,7 +373,7 @@ function stream(text, sid) {
   if (sid === undefined) sid = activeSid;
   const v = viewOf(sid);
   if (!v.streamEl) {
-    const d = document.createElement('div'); d.className = 'row';
+    const d = document.createElement('div'); d.className = 'row ai';
     const p = document.createElement('span'); p.className = 'pref'; p.textContent = '     omni ';
     const t = document.createElement('span'); t.textContent = text;
     d.appendChild(p); d.appendChild(t); v.el.appendChild(d);
@@ -463,7 +471,7 @@ async function boot() {
     const init = await rpc('initialize', {protocol: 1, client: 'web-gui'});
     hdrBase = init.model || 'omni';
     modelChip.textContent = hdrBase;
-    sideFoot.textContent = 'omni @ ' + (init.baseUrl || '').replace(/^https?:\/\//, '');
+    sideFoot.textContent = 'omni v' + (init.version || '?') + ' @ ' + (init.baseUrl || '').replace(/^https?:\/\//, '');
     renderSidebar();
     renderRecent();
     const sessions = (await rpc('session.list', {})).sessions || [];
