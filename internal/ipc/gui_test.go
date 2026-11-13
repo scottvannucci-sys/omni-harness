@@ -44,9 +44,17 @@ func TestRenderIndexWithoutCapabilityDefaults(t *testing.T) {
 }
 
 func TestGUIShellMarkup(t *testing.T) {
-	for _, want := range []string{`id="side"`, `id="openList"`, `id="recentList"`, `id="toolsList"`, `id="mcpList"`, `class="meterwrap"`, `mdToHtml`, `id="modalWrap"`, `gearBtn`, `paneGeneral`, `settings.get`, `row.you`, `row.ai`, `omni v`} {
+	for _, want := range []string{`id="side"`, `id="openList"`, `id="recentList"`, `id="toolsList"`, `id="mcpList"`, `class="meterwrap"`, `mdToHtml`, `id="modalWrap"`, `gearBtn`, `gearTop`, `id="sideScroll"`, `paneGeneral`, `settings.get`, `row.you`, `row.ai`, `omni v`} {
 		if !strings.Contains(indexHTML, want) {
 			t.Errorf("GUI shell missing %s", want)
 		}
+	}
+	// regression (found in the field): boot() must never write textContent
+	// to #sideFoot — that wipes the gear button inside it
+	if strings.Contains(indexHTML, "sideFoot.textContent") {
+		t.Error("boot() writes sideFoot.textContent — this erases the gear button at page load")
+	}
+	if !strings.Contains(indexHTML, "footText.textContent") {
+		t.Error("version must be written into #footText, not #sideFoot")
 	}
 }

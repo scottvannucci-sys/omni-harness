@@ -25,7 +25,9 @@ const indexHTML = `<!doctype html>
 
   /* ── sidebar ── */
   #side { width:252px; min-width:252px; background:var(--side); border-right:1px solid var(--line);
-    display:flex; flex-direction:column; overflow-y:auto; }
+    display:flex; flex-direction:column; overflow:hidden; }
+  #sideScroll { flex:1; overflow-y:auto; min-height:0; }
+  #gearTop { color:var(--accent); margin-top:2px; }
   .brand { display:flex; align-items:center; gap:8px; padding:14px 14px 10px; font-weight:600; font-size:15px; }
   .brand .dot { width:10px; height:10px; border-radius:50%; background:var(--accent);
     box-shadow:0 0 8px var(--accent); }
@@ -98,8 +100,8 @@ const indexHTML = `<!doctype html>
   #send:hover { background:var(--accent); }
   .hint { max-width:860px; margin:0 auto; width:calc(100% - 48px); padding:4px 4px 12px;
     color:var(--dim); font-size:11px; text-align:center; }
-  .foot { margin-top:auto; padding:8px 10px 10px 14px; font-size:11px; color:var(--dim);
-    border-top:1px solid var(--line); display:flex; align-items:center; gap:8px; }
+  .foot { padding:8px 10px 10px 14px; font-size:11px; color:var(--dim);
+    border-top:1px solid var(--line); display:flex; align-items:center; gap:8px; flex:none; }
   .foot #footText { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
   #gearBtn { background:none; border:none; color:var(--dim); font-size:15px; cursor:pointer; flex:none; }
   #gearBtn:hover { color:var(--accent); }
@@ -144,6 +146,8 @@ const indexHTML = `<!doctype html>
 <div id="app">
   <aside id="side">
     <div class="brand"><span class="dot"></span>omni<span class="chip" id="modelChip">…</span></div>
+    <button id="gearTop" class="sideitem">⚙ settings</button>
+    <div id="sideScroll">
     <div class="sect">projects</div>
     <div id="projList"></div>
     <div class="sect">sessions</div>
@@ -155,6 +159,7 @@ const indexHTML = `<!doctype html>
     <div id="toolsList" class="toolscroll"></div>
     <div class="sect">mcp servers</div>
     <div id="mcpList"></div>
+    </div>
     <div class="foot" id="sideFoot"><span id="footText">omni</span><button id="gearBtn" title="settings">⚙</button></div>
   </aside>
   <main id="main">
@@ -199,7 +204,8 @@ const hdr = document.getElementById('hdr'), modelChip = document.getElementById(
       openList = document.getElementById('openList'), recentList = document.getElementById('recentList'),
       toolsList = document.getElementById('toolsList'), mcpList = document.getElementById('mcpList'),
       projList = document.getElementById('projList'),
-      sideFoot = document.getElementById('sideFoot');
+      sideFoot = document.getElementById('sideFoot'), footText = document.getElementById('footText'),
+      gearTop = document.getElementById('gearTop');
 let nextId = 1, hdrBase = 'omni';
 
 // ── per-session views (multi-session GUI, v1.1) ─────────────────────────
@@ -471,7 +477,10 @@ async function boot() {
     const init = await rpc('initialize', {protocol: 1, client: 'web-gui'});
     hdrBase = init.model || 'omni';
     modelChip.textContent = hdrBase;
-    sideFoot.textContent = 'omni v' + (init.version || '?') + ' @ ' + (init.baseUrl || '').replace(/^https?:\/\//, '');
+    // write into the inner span — writing textContent to the outer footer
+    // element would wipe the gear button inside it (the bug that hid
+    // settings for a day; see TestGUIShellMarkup)
+    footText.textContent = 'omni v' + (init.version || '?') + ' @ ' + (init.baseUrl || '').replace(/^https?:\/\//, '');
     renderSidebar();
     renderRecent();
     const sessions = (await rpc('session.list', {})).sessions || [];
@@ -558,6 +567,7 @@ input.addEventListener('keydown', ev => {
 // ── settings modal (v1.1) ───────────────────────────────────────────────
 let S = null; // current snapshot
 document.getElementById('gearBtn').onclick = openSettings;
+gearTop.onclick = openSettings;
 
 async function openSettings() {
   try {
