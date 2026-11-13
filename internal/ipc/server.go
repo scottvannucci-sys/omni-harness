@@ -363,6 +363,82 @@ func (s *Server) dispatch(req *Request) {
 			return
 		}
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "workspace.switch not supported by this handler"})
+	case "settings.get":
+		if hs, ok := s.h.(interface {
+			SettingsGet() (SettingsSnapshot, *RPCError)
+		}); ok {
+			res, rpcErr := hs.SettingsGet()
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.addProject":
+		var p struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name and path required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			AddProject(string, string) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.AddProject(p.Name, p.Path)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.removeProject":
+		var p struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.Name == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			RemoveProject(string) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.RemoveProject(p.Name)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.setMcpSampling":
+		var p struct {
+			Name string `json:"name"`
+			On   bool   `json:"on"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.Name == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name and on required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			SetMCPSampling(string, bool) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.SetMCPSampling(p.Name, p.On)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.setModels":
+		var p struct {
+			BaseURL string `json:"baseUrl"`
+			Model   string `json:"model"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "baseUrl and model required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			SetModels(string, string) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.SetModels(p.BaseURL, p.Model)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
 	default:
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method: " + req.Method})
 	}
@@ -386,6 +462,37 @@ type WorkspaceListResult struct {
 type WorkspaceSwitchResult struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
+}
+
+// ---- settings surface (v1.1) ----
+
+// UIMCPServerDetail is one MCP server in the settings modal.
+type UIMCPServerDetail struct {
+	Name     string `json:"name"`
+	Command  string `json:"command"`
+	Tools    int    `json:"tools"`
+	Sampling bool   `json:"sampling"`
+}
+
+// SettingsSnapshot is everything the settings modal renders.
+type SettingsSnapshot struct {
+	Backend       string              `json:"backend"`
+	BaseURL       string              `json:"baseUrl"`
+	APIKeySet     bool                `json:"apiKeySet"`
+	Model         string              `json:"model"`
+	Models        []string            `json:"models"`
+	Projects      []UIProject         `json:"projects"`
+	MCP           []UIMCPServerDetail `json:"mcp"`
+	Sandbox       bool                `json:"sandbox"`
+	SandboxMemMB  int                 `json:"sandboxMemMB"`
+	AllowReadonly bool                `json:"allowReadonly"`
+	ReviewEdits   bool                `json:"reviewEdits"`
+	MaxTurnTokens int                 `json:"maxTurnTokens"`
+}
+
+type SettingsSetResult struct {
+	OK   bool   `json:"ok"`
+	Note string `json:"note,omitempty"`
 }
 
 // Emit serializes and writes one notification on this connection. Errors

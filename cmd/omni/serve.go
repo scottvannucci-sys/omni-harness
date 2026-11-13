@@ -606,7 +606,7 @@ func (h *serveHandler) UIToolsInfo() ipc.UIToolsPayload {
 		}
 		payload.MCP = append(payload.MCP, ipc.UIMCPServer{Name: name, Tools: count, Sampling: sc.Sampling})
 	}
-	payload.Projects = append(payload.Projects, ipc.UIProject{Name: "default", Path: h.activeWS().path, Active: h.active == "default"})
+	payload.Projects = append(payload.Projects, ipc.UIProject{Name: "default", Path: h.ws["default"].path, Active: h.active == "default"})
 	for name, path := range h.cfg.projects {
 		payload.Projects = append(payload.Projects, ipc.UIProject{Name: name, Path: path, Active: h.active == name})
 	}

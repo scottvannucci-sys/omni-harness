@@ -95,6 +95,46 @@ const indexHTML = `<!doctype html>
   #send:hover { background:var(--accent); }
   .hint { max-width:860px; margin:0 auto; width:calc(100% - 48px); padding:4px 4px 12px;
     color:var(--dim); font-size:11px; text-align:center; }
+  .foot { margin-top:auto; padding:8px 10px 10px 14px; font-size:11px; color:var(--dim);
+    border-top:1px solid var(--line); display:flex; align-items:center; gap:8px; }
+  .foot #footText { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+  #gearBtn { background:none; border:none; color:var(--dim); font-size:15px; cursor:pointer; flex:none; }
+  #gearBtn:hover { color:var(--accent); }
+
+  /* ── settings modal ── */
+  #modalWrap { display:none; position:fixed; inset:0; background:rgba(0,0,0,.55); z-index:50;
+    align-items:center; justify-content:center; }
+  #modalWrap.open { display:flex; }
+  #modal { width:680px; max-width:calc(100vw - 40px); max-height:calc(100vh - 60px); overflow-y:auto;
+    background:var(--side); border:1px solid var(--line); border-radius:14px; padding:18px 20px; }
+  .mhead { display:flex; align-items:center; margin-bottom:10px; }
+  .mhead b { font-size:15px; }
+  .mhead button { margin-left:auto; background:none; border:none; color:var(--dim); font-size:16px; cursor:pointer; }
+  .mtabs { display:flex; gap:4px; margin-bottom:12px; }
+  .mtab { background:none; border:1px solid var(--line); border-radius:8px; color:var(--dim);
+    font:inherit; font-size:12px; padding:4px 12px; cursor:pointer; }
+  .mtab.active { color:var(--accent); border-color:var(--accent); }
+  .mpane { display:none; } .mpane.active { display:block; }
+  .mrow { display:flex; align-items:center; gap:10px; padding:7px 0; border-bottom:1px solid var(--line); font-size:13px; }
+  .mrow:last-child { border-bottom:none; }
+  .mrow .grow { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .mrow .sub { color:var(--dim); font-size:11px; }
+  .mbtn { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px;
+    font:inherit; font-size:12px; padding:4px 12px; cursor:pointer; }
+  .mbtn:hover { border-color:var(--accent); }
+  .mbtn.danger:hover { border-color:var(--err); color:var(--err); }
+  .mbtn.primary { background:var(--accent2); color:#fff; border:none; padding:6px 16px; }
+  .minput { background:var(--panel); border:1px solid var(--line); border-radius:8px; color:var(--text);
+    font:inherit; font-size:13px; padding:6px 10px; outline:none; }
+  .minput:focus { border-color:var(--accent); }
+  select.minput { padding:5px 8px; }
+  .mnote { color:var(--dim); font-size:11px; margin-top:8px; min-height:14px; }
+  .toggle { appearance:none; width:34px; height:18px; border-radius:10px; background:var(--panel);
+    border:1px solid var(--line); position:relative; cursor:pointer; flex:none; }
+  .toggle:checked { background:var(--accent2); border-color:var(--accent2); }
+  .toggle::after { content:''; position:absolute; top:2px; left:2px; width:12px; height:12px;
+    border-radius:50%; background:var(--dim); transition:left .15s; }
+  .toggle:checked::after { left:18px; background:#fff; }
 </style>
 </head>
 <body>
@@ -112,7 +152,7 @@ const indexHTML = `<!doctype html>
     <div id="toolsList" class="toolscroll"></div>
     <div class="sect">mcp servers</div>
     <div id="mcpList"></div>
-    <div class="foot" id="sideFoot">omni</div>
+    <div class="foot" id="sideFoot"><span id="footText">omni</span><button id="gearBtn" title="settings">⚙</button></div>
   </aside>
   <main id="main">
     <div id="topbar">
@@ -131,6 +171,20 @@ const indexHTML = `<!doctype html>
     <div class="hint">enter to run · ↑/↓ input history · approvals appear above the composer</div>
   </main>
 </div>
+<div id="modalWrap"><div id="modal">
+  <div class="mhead"><b>Settings</b><button onclick="closeSettings()">✕</button></div>
+  <div class="mtabs">
+    <button class="mtab active" data-t="general">Model</button>
+    <button class="mtab" data-t="projects">Projects</button>
+    <button class="mtab" data-t="mcp">MCP</button>
+    <button class="mtab" data-t="safety">Safety</button>
+  </div>
+  <div class="mpane active" data-p="general" id="paneGeneral"></div>
+  <div class="mpane" data-p="projects" id="paneProjects"></div>
+  <div class="mpane" data-p="mcp" id="paneMCP"></div>
+  <div class="mpane" data-p="safety" id="paneSafety"></div>
+  <div class="mnote" id="mnote"></div>
+</div></div>
 <script>window.__OMNI_TOOLS__ = __OMNI_TOOLS_JSON__;</script>
 <script>
 // server-injected catalog for the sidebar (see ipc/http.go renderIndex)
@@ -492,6 +546,146 @@ input.addEventListener('keydown', ev => {
     input.value = v.historyPos < 0 ? '' : v.inputHistory[v.inputHistory.length - 1 - v.historyPos];
   }
 });
+
+// ── settings modal (v1.1) ───────────────────────────────────────────────
+let S = null; // current snapshot
+document.getElementById('gearBtn').onclick = openSettings;
+
+async function openSettings() {
+  try {
+    S = await rpc('settings.get', {});
+    renderSettings();
+    document.getElementById('modalWrap').classList.add('open');
+  } catch (e) { row('▸', 'settings failed: ' + e.message, 'err'); }
+}
+function closeSettings() { document.getElementById('modalWrap').classList.remove('open'); }
+
+document.querySelectorAll('.mtab').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.mtab').forEach(x => x.classList.remove('active'));
+  document.querySelectorAll('.mpane').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  document.querySelector('.mpane[data-p="' + b.dataset.t + '"]').classList.add('active');
+});
+function note(msg) { document.getElementById('mnote').textContent = msg || ''; }
+function el(tag, cls, text) {
+  const d = document.createElement(tag); if (cls) d.className = cls; if (text !== undefined) d.textContent = text; return d;
+}
+
+function renderSettings() {
+  renderGeneral(); renderProjects(); renderMCP(); renderSafety();
+}
+
+function renderGeneral() {
+  const p = document.getElementById('paneGeneral'); p.innerHTML = '';
+  const r1 = el('div', 'mrow');
+  r1.appendChild(el('span', null, 'Model'));
+  const sel = el('select', 'minput'); sel.style.flex = '1';
+  const models = S.models && S.models.length ? S.models : [S.model];
+  for (const m of models) {
+    const o = el('option', null, m); o.value = m; if (m === S.model) o.selected = true; sel.appendChild(o);
+  }
+  r1.appendChild(sel); p.appendChild(r1);
+  const r2 = el('div', 'mrow');
+  r2.appendChild(el('span', null, 'Base URL'));
+  const url = el('input', 'minput'); url.style.flex = '1'; url.value = S.baseUrl;
+  r2.appendChild(url); p.appendChild(r2);
+  const r3 = el('div', 'mrow');
+  r3.appendChild(el('span', 'sub', (S.models ? S.models.length : 0) + ' models discovered from the endpoint' + (S.apiKeySet ? ' · API key set' : ' · no API key')));
+  const apply = el('button', 'mbtn primary', 'apply');
+  apply.onclick = async () => {
+    note('applying…');
+    try {
+      const res = await rpc('settings.setModels', {baseUrl: url.value.trim(), model: sel.value});
+      S.baseUrl = url.value.trim(); S.model = sel.value;
+      modelChip.textContent = S.model;
+      note(res.note || 'applied');
+      row('▸', 'model switched to ' + S.model + ' @ ' + S.baseUrl, 'dim');
+    } catch (e) { note('failed: ' + e.message); }
+  };
+  r3.appendChild(apply); p.appendChild(r3);
+  if (!S.models || !S.models.length) {
+    p.appendChild(el('div', 'mnote', 'model discovery returned nothing — type-free switch still works: pick stays on the current model'));
+  }
+}
+
+function renderProjects() {
+  const p = document.getElementById('paneProjects'); p.innerHTML = '';
+  for (const pr of S.projects) {
+    const r = el('div', 'mrow');
+    const name = el('span', 'grow'); name.textContent = pr.name;
+    const sub = el('span', 'sub'); sub.textContent = pr.path; name.appendChild(document.createElement('br')); name.appendChild(sub);
+    r.appendChild(name);
+    if (pr.name !== 'default') {
+      if (pr.active) r.appendChild(el('span', 'badge m', 'active'));
+      const rm = el('button', 'mbtn danger', 'remove');
+      rm.onclick = async () => {
+        try {
+          const res = await rpc('settings.removeProject', {name: pr.name});
+          note(res.note || 'removed'); await openSettingsRefresh(); renderSidebar();
+        } catch (e) { note('failed: ' + e.message); }
+      };
+      r.appendChild(rm);
+    } else {
+      r.appendChild(el('span', 'badge', 'default'));
+    }
+    p.appendChild(r);
+  }
+  const add = el('div', 'mrow');
+  const n = el('input', 'minput'); n.placeholder = 'name'; n.style.width = '130px';
+  const pa = el('input', 'minput'); pa.placeholder = 'absolute path to an existing directory'; pa.style.flex = '1';
+  const btn = el('button', 'mbtn primary', 'add project');
+  btn.onclick = async () => {
+    note('adding…');
+    try {
+      const res = await rpc('settings.addProject', {name: n.value, path: pa.value});
+      note(res.note || 'added'); await openSettingsRefresh(); renderSidebar();
+    } catch (e) { note('failed: ' + e.message); }
+  };
+  add.appendChild(n); add.appendChild(pa); add.appendChild(btn); p.appendChild(add);
+}
+
+function renderMCP() {
+  const p = document.getElementById('paneMCP'); p.innerHTML = '';
+  if (!S.mcp.length) { p.appendChild(el('div', 'mrow', 'no MCP servers configured (add them in config.json)')); return; }
+  for (const s of S.mcp) {
+    const r = el('div', 'mrow');
+    const nm = el('span', 'grow'); nm.textContent = s.name;
+    const sub = el('span', 'sub'); sub.textContent = s.command + ' · ' + s.tools + ' tool(s)';
+    nm.appendChild(document.createElement('br')); nm.appendChild(sub);
+    r.appendChild(nm);
+    r.appendChild(el('span', 'sub', 'sampling'));
+    const t = el('input', 'toggle'); t.type = 'checkbox'; t.checked = s.sampling;
+    t.onchange = async () => {
+      try {
+        const res = await rpc('settings.setMcpSampling', {name: s.name, on: t.checked});
+        note(res.note || 'saved'); s.sampling = t.checked;
+      } catch (e) { note('failed: ' + e.message); t.checked = !t.checked; }
+    };
+    r.appendChild(t); p.appendChild(r);
+  }
+}
+
+function renderSafety() {
+  const p = document.getElementById('paneSafety'); p.innerHTML = '';
+  const rows = [
+    ['process sandbox (command trees die with their command)', S.sandbox],
+    ['pre-approved read-only commands', S.allowReadonly],
+    ['review file edits via approval flow', S.reviewEdits],
+  ];
+  for (const [label, on] of rows) {
+    const r = el('div', 'mrow');
+    r.appendChild(el('span', 'grow', label));
+    const t = el('input', 'toggle'); t.type = 'checkbox'; t.checked = on;
+    t.disabled = true; t.title = 'edit in config.json (safety section)';
+    r.appendChild(t); p.appendChild(r);
+  }
+  p.appendChild(el('div', 'mnote', 'safety toggles are read-only here by design — they belong in the reviewed config file'));
+}
+
+async function openSettingsRefresh() {
+  S = await rpc('settings.get', {});
+  renderSettings(); note('');
+}
 </script>
 </body>
 </html>

@@ -5,6 +5,16 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **GUI settings menu** — a gear button in the sidebar opens a tabbed modal:
+  **Model** (picker populated by live model discovery from the endpoint's
+  `/models`, base-URL field, live apply across all workspace engines),
+  **Projects** (add with validation — name uniqueness, absolute existing
+  path; remove; default is reserved), **MCP** (per-server sampling toggles,
+  command + tool counts), **Safety** (read-only view of the sandbox /
+  read-only-allowlist / review-edits state — those stay in the reviewed
+  config file by design). Backed by `settings.*` capability RPCs; changes
+  persist to `~/.omni-harness/config.json` (unknown top-level keys
+  survive; a persist failure keeps the in-session change and says so).
 - **Projects/workspaces** — configure named workspaces
   (`"projects": { "alpha": "C:/path/to/alpha" }`) and switch between them
   from the GUI sidebar (**projects** section) or the new

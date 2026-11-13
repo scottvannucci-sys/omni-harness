@@ -118,6 +118,10 @@ func (r *rawSummarizer) Summarize(ctx stdctx.Context, prev string, evicted []pro
 
 // SetContextWindow enables auto-compaction for the given model window
 // (tokens). reserveOutput is kept for the model's reply.
+// ContextWindow reports the configured window (0 = auto-discovered value
+// stored in windowTokens after Run; see discoverContextWindow callers).
+func (e *Engine) ContextWindow() int { return e.windowTokens }
+
 func (e *Engine) SetContextWindow(windowTokens, reserveOutput int) {
 	if windowTokens <= 0 {
 		return

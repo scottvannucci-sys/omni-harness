@@ -1,0 +1,315 @@
+package main
+
+// Settings surface (v1.1): the GUI reads a config snapshot and mutates it
+// through capability RPCs; changes persist to ~/.omni-harness/config.json
+// (unknown TOP-LEVEL keys survive; nested unknown fields under known
+// sections are re-marshalled away — documented in DECISIONS #31). Model
+// changes apply live to every workspace engine; project and MCP-sampling
+// changes persist and apply to newly built workspaces / after restart.
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"omni-harness/internal/ipc"
+)
+
+// fileConfigFromCfg mirrors a resolved cfg back into file form.
+func fileConfigFromCfg(c cfg) fileConfig {
+	var fc fileConfig
+	fc.Provider.Backend = c.Backend
+	fc.Provider.BaseURL = c.BaseURL
+	fc.Provider.APIKey = c.APIKey
+	fc.Provider.Model = c.Model
+	fc.Engine.MaxSteps = c.maxSteps
+	fc.Engine.MaxToolOutputBytes = c.maxOutput
+	fc.Engine.ContextWindow = c.contextWindow
+	fc.Engine.ReserveOutput = c.reserveOutput
+	fc.Engine.MaxTurnTokens = c.maxTurnTokens
+	sub := c.subagents
+	fc.Engine.Subagents = &sub
+	fc.UI.ShowReasoning = c.showReasoning
+	fc.Safety.CommandDenyPatterns = c.denyPatterns
+	fc.Safety.CommandAllowPatterns = c.allowPatterns
+	fc.Safety.ReviewEdits = c.reviewEdits
+	dar := c.defaultAllowReadonly
+	fc.Safety.DefaultAllowReadonly = &dar
+	sb := c.sandbox
+	fc.Safety.Sandbox = &sb
+	mem := c.sandboxMemMB
+	fc.Safety.MaxProcessMemoryMB = &mem
+	fc.SessionsDir = c.sessionsDir
+	fc.Projects = c.projects
+	if len(c.mcpServers) > 0 {
+		fc.MCP = map[string]struct {
+			Command  string            `json:"command"`
+			Args     []string          `json:"args,omitempty"`
+			Env      map[string]string `json:"env,omitempty"`
+			Sampling bool              `json:"sampling"`
+		}{}
+		for name, s := range c.mcpServers {
+			fc.MCP[name] = struct {
+				Command  string            `json:"command"`
+				Args     []string          `json:"args,omitempty"`
+				Env      map[string]string `json:"env,omitempty"`
+				Sampling bool              `json:"sampling"`
+			}{s.Command, s.Args, s.Env, s.Sampling}
+		}
+	}
+	return fc
+}
+
+// saveConfigFileTo writes the config file, preserving unknown TOP-LEVEL
+// keys from the existing file (nested unknowns under known sections are
+// not preserved — the file is re-marshalled from typed config).
+func saveConfigFileTo(path string, c cfg) error {
+	fc := fileConfigFromCfg(c)
+	fb, err := json.Marshal(fc)
+	if err != nil {
+		return err
+	}
+	out := map[string]json.RawMessage{}
+	if b, rerr := os.ReadFile(path); rerr == nil {
+		_ = json.Unmarshal(b, &out) // best-effort: broken file = fresh write
+	}
+	fm := map[string]json.RawMessage{}
+	if err := json.Unmarshal(fb, &fm); err != nil {
+		return err
+	}
+	for k, v := range fm {
+		out[k] = v
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o600)
+}
+
+// ---- capability methods on serveHandler ----
+
+// SettingsGet returns the full snapshot the GUI settings modal renders.
+func (h *serveHandler) SettingsGet() (ipc.SettingsSnapshot, *ipc.RPCError) {
+	h.mu.Lock()
+	c := h.cfg
+	h.mu.Unlock()
+	snap := ipc.SettingsSnapshot{
+		Backend:       c.Backend,
+		BaseURL:       c.BaseURL,
+		APIKeySet:     c.APIKey != "",
+		Model:         c.Model,
+		Models:        listModels(c),
+		Projects:      []ipc.UIProject{},
+		MCP:           []ipc.UIMCPServerDetail{},
+		Sandbox:       c.sandbox,
+		SandboxMemMB:  c.sandboxMemMB,
+		AllowReadonly: c.defaultAllowReadonly,
+		ReviewEdits:   c.reviewEdits,
+		MaxTurnTokens: c.maxTurnTokens,
+	}
+	payload := h.UIToolsInfo()
+	snap.Projects = payload.Projects
+	for name, sc := range c.mcpServers {
+		count := 0
+		for _, t := range payload.Tools {
+			if t.Server == name {
+				count++
+			}
+		}
+		snap.MCP = append(snap.MCP, ipc.UIMCPServerDetail{Name: name, Command: sc.Command, Tools: count, Sampling: sc.Sampling})
+	}
+	return snap, nil
+}
+
+// AddProject registers and persists a named workspace. The path must be
+// absolute and exist (we do not create directories behind the user's back).
+func (h *serveHandler) AddProject(name, path string) (ipc.SettingsSetResult, *ipc.RPCError) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "default" {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "project name required (and 'default' is reserved)"}
+	}
+	abs, err := filepath.Abs(strings.TrimSpace(path))
+	if err != nil {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "path must be absolute: " + err.Error()}
+	}
+	if st, serr := os.Stat(abs); serr != nil || !st.IsDir() {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "path must be an existing directory: " + abs}
+	}
+	h.mu.Lock()
+	if _, exists := h.cfg.projects[name]; exists {
+		h.mu.Unlock()
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "project " + name + " already exists"}
+	}
+	if h.cfg.projects == nil {
+		h.cfg.projects = map[string]string{}
+	}
+	h.cfg.projects[name] = abs
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("project added for this session, but persisting failed: %v", saveErr))
+	}
+	return ipc.SettingsSetResult{OK: true, Note: "switch to it from the projects section; the workspace engine builds on first switch"}, nil
+}
+
+// RemoveProject unregisters a workspace (files on disk are untouched).
+// Open sessions in it keep working; it leaves the workspace list.
+func (h *serveHandler) RemoveProject(name string) (ipc.SettingsSetResult, *ipc.RPCError) {
+	h.mu.Lock()
+	if _, exists := h.cfg.projects[name]; !exists {
+		h.mu.Unlock()
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "unknown project " + name}
+	}
+	delete(h.cfg.projects, name)
+	wasActive := h.active == name
+	if wasActive {
+		h.active = "default"
+	}
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	note := ""
+	if wasActive {
+		note = "active workspace reset to default"
+	}
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("removed for this session, but persisting failed: %v", saveErr))
+	}
+	return ipc.SettingsSetResult{OK: true, Note: note}, nil
+}
+
+// SetMCPSampling toggles a server's sampling flag (persisted; applies to
+// newly built workspace engines and after restart).
+func (h *serveHandler) SetMCPSampling(name string, on bool) (ipc.SettingsSetResult, *ipc.RPCError) {
+	h.mu.Lock()
+	sc, ok := h.cfg.mcpServers[name]
+	if !ok {
+		h.mu.Unlock()
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "unknown mcp server " + name}
+	}
+	sc.Sampling = on
+	h.cfg.mcpServers[name] = sc
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("toggled for this session, but persisting failed: %v", saveErr))
+	}
+	return ipc.SettingsSetResult{OK: true, Note: "applies to newly built workspaces and after restart"}, nil
+}
+
+// SetModels switches provider endpoint/model live: the config persists and
+// every workspace engine gets a fresh provider. Running turns finish on
+// the old provider.
+func (h *serveHandler) SetModels(baseURL, model string) (ipc.SettingsSetResult, *ipc.RPCError) {
+	baseURL = strings.TrimSpace(baseURL)
+	model = strings.TrimSpace(model)
+	if baseURL == "" || model == "" {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "baseURL and model are required"}
+	}
+	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "baseURL must be http(s)"}
+	}
+	h.mu.Lock()
+	h.cfg.BaseURL = baseURL
+	h.cfg.Model = model
+	nc := h.cfg
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("switched for this session, but persisting failed: %v", saveErr))
+	}
+	// live-apply: swap every workspace engine's provider
+	h.mu.Lock()
+	for _, ws := range h.ws {
+		ws.engine.Provider = newProvider(nc)
+		if ws.engine.ContextWindow() == 0 {
+			ws.engine.SetContextWindow(discoverContextWindow(nc), nc.reserveOutput)
+		}
+	}
+	h.mu.Unlock()
+	return ipc.SettingsSetResult{OK: true, Note: "model switched live on all workspaces"}, nil
+}
+
+func mustConfigPath() string {
+	p, err := configFilePathFn()
+	if err != nil {
+		return "config.json"
+	}
+	return p
+}
+
+// listModels discovers model ids from the endpoint (best-effort, 3s).
+func listModels(c cfg) []string {
+	client := &http.Client{Timeout: 3 * time.Second}
+	if c.Backend == "ollama" {
+		b, err := getJSON(client, strings.TrimRight(c.BaseURL, "/")+"/api/tags", "")
+		if err != nil {
+			return nil
+		}
+		var v struct {
+			Models []struct {
+				Name string `json:"name"`
+			} `json:"models"`
+		}
+		if json.Unmarshal(b, &v) != nil {
+			return nil
+		}
+		out := make([]string, 0, len(v.Models))
+		for _, m := range v.Models {
+			out = append(out, m.Name)
+		}
+		return out
+	}
+	b, err := getJSON(client, strings.TrimRight(c.BaseURL, "/")+"/models", c.APIKey)
+	if err != nil {
+		return nil
+	}
+	var v struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(b, &v) != nil {
+		return nil
+	}
+	out := make([]string, 0, len(v.Data))
+	for _, m := range v.Data {
+		out = append(out, m.ID)
+	}
+	return out
+}
+
+func getJSON(client *http.Client, url, apiKey string) ([]byte, error) {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("GET %s: %d", url, resp.StatusCode)
+	}
+	buf := make([]byte, 0, 64<<10)
+	tmp := make([]byte, 32<<10)
+	for {
+		n, rerr := resp.Body.Read(tmp)
+		buf = append(buf, tmp[:n]...)
+		if rerr != nil || len(buf) > 4<<20 {
+			break
+		}
+	}
+	return buf, nil
+}
