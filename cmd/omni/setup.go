@@ -141,12 +141,16 @@ func doctorCmd(args []string) error {
 			}
 			toolList, terr := client.ListTools()
 			dur := time.Since(start).Round(100 * time.Millisecond)
+			samplingNote := ""
+			if sc.Sampling {
+				samplingNote = ", sampling ON"
+			}
 			client.Close()
 			if terr != nil {
 				check("mcp:"+name, "started, tools/list failed", false, fmt.Sprintf("%v (stderr: %s)", terr, logPath))
 				continue
 			}
-			check("mcp:"+name, fmt.Sprintf("live handshake OK — %d tool(s), %s", len(toolList), dur), true, "")
+			check("mcp:"+name, fmt.Sprintf("live handshake OK — %d tool(s), %s%s", len(toolList), dur, samplingNote), true, "")
 		}
 	}
 

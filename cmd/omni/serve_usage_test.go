@@ -52,9 +52,9 @@ func testServeHandler(t *testing.T, steps []provider.FakeStep) (*serveHandler, *
 	}
 	eng.Provider = &provider.Fake{Steps: steps}
 	eng.SetContextWindow(32000, 100)
-	h := &serveHandler{cfg: c, engine: eng, open: map[string]*serveSession{}}
+	h := &serveHandler{cfg: c, ws: map[string]*wsState{"default": {name: "default", path: workDir, sessionsDir: c.sessionsDir, engine: eng, open: map[string]*serveSession{}}}, active: "default", sid2ws: map[string]string{}}
 	h.info = ipc.InitializeResult{Protocol: ipc.ProtocolVersion, Server: "test", Model: "fake"}
-	h.engine.L = serveListener{h: h, sid: "test"}
+	h.activeWS().engine.L = serveListener{h: h, sid: "test"}
 	em := &recordingEmitter{}
 	h.Attach(em)
 	return h, em
@@ -68,12 +68,12 @@ func TestServeHandlerEmitsUsage(t *testing.T) {
 		{Deltas: []provider.FakeDelta{{Text: "done"}}, Usage: &provider.Usage{InputTokens: 150, OutputTokens: 60}},
 	})
 	// the tool needs its file
-	if err := os.WriteFile(filepath.Join(h.engine.Tools.Env().WorkDir, "a.txt"), []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(h.activeWS().engine.Tools.Env().WorkDir, "a.txt"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	sess := mustSession(t, h)
-	if err := h.engine.Run(stdctx.Background(), sess, "go"); err != nil {
+	if err := h.activeWS().engine.Run(stdctx.Background(), sess, "go"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -117,13 +117,15 @@ func TestServeHandlerSubmitTurnEmitsUsageOverHandler(t *testing.T) {
 
 func mustSession(t *testing.T, h *serveHandler) *session.Session {
 	t.Helper()
-	s, err := session.Create(h.cfg.sessionsDir)
+	ws := h.activeWS()
+	s, err := session.Create(ws.sessionsDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
 	h.mu.Lock()
-	h.open[s.ID] = &serveSession{sess: s}
+	ws.open[s.ID] = &serveSession{sess: s}
+	h.sid2ws[s.ID] = ws.name
 	h.mu.Unlock()
 	return s
 }

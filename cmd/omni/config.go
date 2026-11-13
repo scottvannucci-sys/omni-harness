@@ -40,18 +40,21 @@ type fileConfig struct {
 		Sandbox              *bool    `json:"sandbox"`
 		MaxProcessMemoryMB   *int     `json:"max_process_memory_mb"`
 	} `json:"safety"`
-	SessionsDir string `json:"sessions_dir"`
+	SessionsDir string            `json:"sessions_dir"`
+	Projects    map[string]string `json:"projects"` // name → absolute workspace path (v1.1)
 	MCP         map[string]struct {
-		Command string            `json:"command"`
-		Args    []string          `json:"args,omitempty"`
-		Env     map[string]string `json:"env,omitempty"`
+		Command  string            `json:"command"`
+		Args     []string          `json:"args,omitempty"`
+		Env      map[string]string `json:"env,omitempty"`
+		Sampling bool              `json:"sampling"`
 	} `json:"mcp"`
 }
 
 type mcpServerConfig struct {
-	Command string
-	Args    []string
-	Env     map[string]string
+	Command  string
+	Args     []string
+	Env      map[string]string
+	Sampling bool
 }
 
 type cfg struct {
@@ -72,6 +75,7 @@ type cfg struct {
 	subagents             bool // task tool enabled (v0.6); default true
 	maxTurnTokens         int  // per-turn output budget (0 = unlimited)
 	mcpServers            map[string]mcpServerConfig
+	projects              map[string]string // named workspaces (v1.1)
 }
 
 func configFilePath() (string, error) {
@@ -158,7 +162,18 @@ func loadConfig() cfg {
 					if c.mcpServers == nil {
 						c.mcpServers = map[string]mcpServerConfig{}
 					}
-					c.mcpServers[name] = mcpServerConfig{Command: s.Command, Args: s.Args, Env: s.Env}
+					c.mcpServers[name] = mcpServerConfig{Command: s.Command, Args: s.Args, Env: s.Env, Sampling: s.Sampling}
+				}
+				for name, path := range fc.Projects {
+					if path == "" {
+						continue
+					}
+					if abs, aerr := filepath.Abs(path); aerr == nil {
+						if c.projects == nil {
+							c.projects = map[string]string{}
+						}
+						c.projects[name] = abs
+					}
 				}
 				if fc.Engine.Subagents != nil {
 					c.subagents = *fc.Engine.Subagents

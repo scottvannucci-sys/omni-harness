@@ -27,22 +27,36 @@ import (
 	"omni-harness/internal/ipc"
 	"omni-harness/internal/provider"
 	"omni-harness/internal/session"
+	"omni-harness/internal/tools"
 )
 
-// serveHandler implements ipc.Handler over a live engine. Multi-session
+// serveHandler implements ipc.Handler over live engines. Multi-session
 // (v1.1): any number of sessions can be open at once, each with its own
 // turn state and approval channel; turns on different sessions run
-// concurrently (the engine's listener is per-turn). One handler mutex
-// guards the map and per-session fields — explicit critical sections only,
-// never nested (DECISIONS #21).
+// concurrently (the engine's listener is per-turn). Multi-workspace
+// (v1.1): named projects each get their own engine (lazily built on first
+// switch), session store, and omni.md; the default workspace keeps the
+// process-cwd sessions dir for backward compatibility. One handler mutex
+// guards the maps and per-session fields — explicit critical sections
+// only, never nested (DECISIONS #21).
 type serveHandler struct {
 	mu     sync.Mutex
 	info   ipc.InitializeResult
 	cfg    cfg
-	engine *engine.Engine
-	open   map[string]*serveSession
+	ws     map[string]*wsState // by workspace name
+	active string              // active workspace name
+	sid2ws map[string]string   // session id → workspace name (routing)
 
-	emitters []ipc.Emitter // every attached connection sees every session's stream
+	emitters []ipc.Emitter // every attached connection sees every stream
+}
+
+// wsState is one workspace: its engine and open sessions.
+type wsState struct {
+	name        string
+	path        string // absolute workspace path (tool root, omni.md root)
+	sessionsDir string
+	engine      *engine.Engine
+	open        map[string]*serveSession
 }
 
 // serveSession is the live state of one open session.
@@ -59,8 +73,6 @@ type serveSession struct {
 	approvalChan    chan engine.Decision
 }
 
-func (st *serveSession) id() string { return st.sess.ID }
-
 func newServeHandler(c cfg) (*serveHandler, error) {
 	workDir, err := os.Getwd()
 	if err != nil {
@@ -70,7 +82,13 @@ func newServeHandler(c cfg) (*serveHandler, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &serveHandler{cfg: c, engine: eng, open: map[string]*serveSession{}}
+	def := &wsState{name: "default", path: workDir, sessionsDir: c.sessionsDir, engine: eng, open: map[string]*serveSession{}}
+	h := &serveHandler{
+		cfg:    c,
+		ws:     map[string]*wsState{"default": def},
+		active: "default",
+		sid2ws: map[string]string{},
+	}
 	h.info = ipc.InitializeResult{
 		Protocol:      ipc.ProtocolVersion,
 		Server:        "omni",
@@ -82,11 +100,109 @@ func newServeHandler(c cfg) (*serveHandler, error) {
 	return h, nil
 }
 
-// sessionState returns the live state for id, or nil.
+// wsFor returns the workspace owning a session id (falls back to the
+// active workspace for ids that are not open yet).
+func (h *serveHandler) wsFor(sessionID string) *wsState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if name, ok := h.sid2ws[sessionID]; ok {
+		return h.ws[name]
+	}
+	return h.ws[h.active]
+}
+
+// activeWS returns the active workspace.
+func (h *serveHandler) activeWS() *wsState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ws[h.active]
+}
+
+// ensureWorkspace returns the named workspace, building its engine on
+// first use (lazy: switching is cheap until a workspace is touched). MCP
+// servers are re-registered per workspace engine — a documented cost of
+// workspace isolation (each server process is workspace-scoped).
+func (h *serveHandler) ensureWorkspace(name string) (*wsState, error) {
+	h.mu.Lock()
+	if ws := h.ws[name]; ws != nil {
+		h.mu.Unlock()
+		return ws, nil
+	}
+	path, ok := h.cfg.projects[name]
+	h.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown workspace %q — configured projects: %v", name, h.configuredProjects())
+	}
+	eng, err := newEngineFor(h.cfg, path, h.cfg.maxSteps)
+	if err != nil {
+		return nil, fmt.Errorf("workspace %q: %v", name, err)
+	}
+	eng.SetApprover(h) // approvals ride the protocol (routed by session id)
+	// background-job output streams to every client (jobs are
+	// workspace-scoped but session-less)
+	eng.Tools.Env().SetJobNotifier(func(jobID, chunk string) {
+		h.emitTurn("", ipc.NotifyJobOutput, map[string]any{"jobId": jobID, "chunk": chunk, "workspace": name})
+	})
+	ws := &wsState{
+		name:        name,
+		path:        path,
+		sessionsDir: filepath.Join(path, ".omni", "sessions"),
+		engine:      eng,
+		open:        map[string]*serveSession{},
+	}
+	h.mu.Lock()
+	if existing := h.ws[name]; existing != nil { // raced with a parallel switch
+		h.mu.Unlock()
+		return existing, nil // the losing engine idles until process exit (rare)
+	}
+	h.ws[name] = ws
+	h.mu.Unlock()
+	return ws, nil
+}
+
+func (h *serveHandler) configuredProjects() []string {
+	names := make([]string, 0, len(h.cfg.projects)+1)
+	names = append(names, "default")
+	for n := range h.cfg.projects {
+		names = append(names, n)
+	}
+	return names
+}
+
+// WorkspaceList reports the configured workspaces (optional capability).
+func (h *serveHandler) WorkspaceList() ipc.WorkspaceListResult {
+	out := []ipc.WorkspaceInfo{{
+		Name: "default",
+		Path: h.activeWS().path,
+	}}
+	for name, path := range h.cfg.projects {
+		out = append(out, ipc.WorkspaceInfo{Name: name, Path: path})
+	}
+	return ipc.WorkspaceListResult{Workspaces: out, Active: h.active}
+}
+
+// WorkspaceSwitch makes the named workspace active: new sessions land
+// there, session.list shows its store. Already-running turns elsewhere
+// keep running (per-workspace engines).
+func (h *serveHandler) WorkspaceSwitch(name string) (ipc.WorkspaceSwitchResult, *ipc.RPCError) {
+	ws, err := h.ensureWorkspace(name)
+	if err != nil {
+		return ipc.WorkspaceSwitchResult{}, rpcInternal(err)
+	}
+	h.mu.Lock()
+	h.active = ws.name
+	h.mu.Unlock()
+	return ipc.WorkspaceSwitchResult{Name: ws.name, Path: ws.path}, nil
+}
+
+// sessionState returns the live state for id across workspaces, or nil.
 func (h *serveHandler) sessionState(id string) *serveSession {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.open[id]
+	if name, ok := h.sid2ws[id]; ok {
+		return h.ws[name].open[id]
+	}
+	return nil
 }
 
 // serveApprover marks serveHandler as an engine.Approver over the protocol.
@@ -94,7 +210,12 @@ func (h *serveHandler) sessionState(id string) *serveSession {
 // approval.respond (or turn interrupt/cancel).
 func (h *serveHandler) RequestApproval(ctx stdctx.Context, req engine.ApprovalRequest) (engine.Decision, error) {
 	h.mu.Lock()
-	st := h.open[req.SessionID]
+	wsName, ok := h.sid2ws[req.SessionID]
+	if !ok {
+		h.mu.Unlock()
+		return engine.Deny, fmt.Errorf("approval for unknown session %q", req.SessionID)
+	}
+	st := h.ws[wsName].open[req.SessionID]
 	if st == nil {
 		h.mu.Unlock()
 		return engine.Deny, fmt.Errorf("approval for unknown session %q", req.SessionID)
@@ -126,9 +247,11 @@ func (h *serveHandler) RequestApproval(ctx stdctx.Context, req engine.ApprovalRe
 		return dec, nil
 	case <-ctx.Done():
 		h.mu.Lock()
-		if st := h.open[req.SessionID]; st != nil {
-			st.approvalChan = nil
-			st.approvalPending = false
+		if wsName, ok := h.sid2ws[req.SessionID]; ok {
+			if st := h.ws[wsName].open[req.SessionID]; st != nil {
+				st.approvalChan = nil
+				st.approvalPending = false
+			}
 		}
 		h.mu.Unlock()
 		return "", ctx.Err()
@@ -209,7 +332,8 @@ func (h *serveHandler) Initialize(p ipc.InitializeParams) (ipc.InitializeResult,
 }
 
 func (h *serveHandler) SessionList() (ipc.SessionListResult, *ipc.RPCError) {
-	infos, err := session.List(h.cfg.sessionsDir)
+	ws := h.activeWS()
+	infos, err := session.List(ws.sessionsDir)
 	if err != nil {
 		return ipc.SessionListResult{}, rpcInternal(err)
 	}
@@ -221,24 +345,36 @@ func (h *serveHandler) SessionList() (ipc.SessionListResult, *ipc.RPCError) {
 }
 
 func (h *serveHandler) SessionNew() (ipc.SessionNewResult, *ipc.RPCError) {
-	s, err := session.Create(h.cfg.sessionsDir)
+	ws := h.activeWS()
+	s, err := session.Create(ws.sessionsDir)
 	if err != nil {
 		return ipc.SessionNewResult{}, rpcInternal(err)
 	}
 	h.mu.Lock()
-	h.open[s.ID] = &serveSession{sess: s}
+	ws.open[s.ID] = &serveSession{sess: s}
+	h.sid2ws[s.ID] = ws.name
 	h.mu.Unlock()
 	return ipc.SessionNewResult{SessionID: s.ID}, nil
 }
 
 func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.SessionResumeResult, *ipc.RPCError) {
-	path, err := sessionIDArg(h.cfg.sessionsDir, id)
+	// route to the workspace that owns this session (a resumed session may
+	// belong to a non-active workspace); unknown ids try the active one
+	h.mu.Lock()
+	wsName, known := h.sid2ws[id]
+	if !known {
+		wsName = h.active
+	}
+	ws := h.ws[wsName]
+	h.mu.Unlock()
+
+	path, err := sessionIDArg(ws.sessionsDir, id)
 	if err != nil {
 		return ipc.SessionResumeResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: err.Error()}
 	}
 	// lock discipline: explicit sections, never nested (DECISIONS #21).
 	h.mu.Lock()
-	st := h.open[id]
+	st := ws.open[id]
 	pending := st != nil && st.approvalPending
 	h.mu.Unlock()
 
@@ -252,29 +388,31 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 	}
 
 	h.mu.Lock()
-	existing, ok := h.open[id]
+	existing, ok := ws.open[id]
 	if ok {
 		// already open: keep the live state (a running turn keeps running);
 		// just refresh the session object if the caller is reconnecting
 		existing.sess = s
 	} else {
-		h.open[id] = &serveSession{sess: s}
+		ws.open[id] = &serveSession{sess: s}
 	}
+	h.sid2ws[id] = ws.name
 	snap := h.snapshotLocked(s)
 	h.mu.Unlock()
 	return ipc.SessionResumeResult{SessionID: s.ID, Snapshot: snap}, nil
 }
 
 func (h *serveHandler) SubmitTurn(p ipc.TurnSubmitParams) *ipc.RPCError {
+	ws := h.wsFor(p.SessionID)
 	h.mu.Lock()
-	st := h.open[p.SessionID]
+	st := ws.open[p.SessionID]
 	if st == nil {
-		open := make([]string, 0, len(h.open))
-		for id := range h.open {
+		open := make([]string, 0, len(ws.open))
+		for id := range ws.open {
 			open = append(open, id)
 		}
 		h.mu.Unlock()
-		return &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf("session %q is not open (open: %v) — call session.new or session.resume first", p.SessionID, open)}
+		return &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf("session %q is not open (open in %s: %v) — call session.new or session.resume first", p.SessionID, ws.name, open)}
 	}
 	if st.activeRunning {
 		h.mu.Unlock()
@@ -295,7 +433,7 @@ func (h *serveHandler) SubmitTurn(p ipc.TurnSubmitParams) *ipc.RPCError {
 
 	// turns on different sessions run concurrently; each carries its own
 	// listener tagged with the session id
-	runErr := h.engine.RunWithListener(serveListener{h: h, sid: p.SessionID}, ctx, sess, text)
+	runErr := ws.engine.RunWithListener(serveListener{h: h, sid: p.SessionID}, ctx, sess, text)
 
 	h.mu.Lock()
 	st.activeRunning = false
@@ -324,21 +462,22 @@ func (h *serveHandler) SubmitTurn(p ipc.TurnSubmitParams) *ipc.RPCError {
 
 func (h *serveHandler) Interrupt() (bool, *ipc.RPCError) {
 	// no session id given (TUI/stdio convention): cancel every running turn
+	// across all workspaces
 	h.mu.Lock()
 	var cancels []stdctx.CancelFunc
 	var chans []chan engine.Decision
-	for _, st := range h.open {
-		if st.activeRunning && st.activeCancel != nil {
-			cancels = append(cancels, st.activeCancel)
-		}
-		if st.approvalPending && st.approvalChan != nil {
-			chans = append(chans, st.approvalChan)
-		}
-	}
-	for _, st := range h.open {
-		if st.approvalPending {
-			st.approvalPending = false
-			st.approvalChan = nil
+	for _, ws := range h.ws {
+		for _, st := range ws.open {
+			if st.activeRunning && st.activeCancel != nil {
+				cancels = append(cancels, st.activeCancel)
+			}
+			if st.approvalPending && st.approvalChan != nil {
+				chans = append(chans, st.approvalChan)
+			}
+			if st.approvalPending {
+				st.approvalPending = false
+				st.approvalChan = nil
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -355,8 +494,9 @@ func (h *serveHandler) Interrupt() (bool, *ipc.RPCError) {
 // InterruptSession cancels one session's turn (multi-session GUIs send the
 // tab's session id). Available as an optional capability.
 func (h *serveHandler) InterruptSession(id string) (bool, *ipc.RPCError) {
+	ws := h.wsFor(id)
 	h.mu.Lock()
-	st := h.open[id]
+	st := ws.open[id]
 	if st == nil {
 		h.mu.Unlock()
 		return false, nil
@@ -388,11 +528,16 @@ func (h *serveHandler) InterruptSession(id string) (bool, *ipc.RPCError) {
 func (h *serveHandler) ApprovalRespond(decision string) (bool, *ipc.RPCError) {
 	h.mu.Lock()
 	var ch chan engine.Decision
-	for _, st := range h.open {
-		if st.approvalPending && st.approvalChan != nil {
-			ch = st.approvalChan
-			st.approvalPending = false
-			st.approvalChan = nil
+	for _, ws := range h.ws {
+		for _, st := range ws.open {
+			if st.approvalPending && st.approvalChan != nil {
+				ch = st.approvalChan
+				st.approvalPending = false
+				st.approvalChan = nil
+				break
+			}
+		}
+		if ch != nil {
 			break
 		}
 	}
@@ -405,8 +550,9 @@ func (h *serveHandler) ApprovalRespond(decision string) (bool, *ipc.RPCError) {
 
 // ApprovalRespondSession answers the pending approval of one session.
 func (h *serveHandler) ApprovalRespondSession(id, decision string) (bool, *ipc.RPCError) {
+	ws := h.wsFor(id)
 	h.mu.Lock()
-	st := h.open[id]
+	st := ws.open[id]
 	if st == nil || !st.approvalPending || st.approvalChan == nil {
 		h.mu.Unlock()
 		return false, nil
@@ -432,10 +578,46 @@ func deliverDecision(ch chan engine.Decision, decision string) bool {
 	return true
 }
 
+// UIToolsInfo feeds the GUI sidebar (optional capability used by the HTTP
+// index): builtin tools with permission badges, MCP servers with counts,
+// and the configured projects/workspaces.
+func (h *serveHandler) UIToolsInfo() ipc.UIToolsPayload {
+	payload := ipc.UIToolsPayload{Tools: []ipc.UITool{}, MCP: []ipc.UIMCPServer{}, Projects: []ipc.UIProject{}}
+	active := h.activeWS()
+	for _, def := range active.engine.Tools.Definitions() {
+		perm := "approval-required"
+		tool, ok := active.engine.Tools.Get(def.Name)
+		if ok && tools.PermissionFor(tool) == tools.PermReadOnly {
+			perm = "readonly"
+		}
+		entry := ipc.UITool{Name: def.Name, Description: oneLine(def.Description), Perm: perm}
+		if mcpTool, ok := tool.(tools.MCPTool); ok {
+			entry.Server = mcpTool.Server
+			entry.Perm = "mcp"
+		}
+		payload.Tools = append(payload.Tools, entry)
+	}
+	for name, sc := range h.cfg.mcpServers {
+		count := 0
+		for _, t := range payload.Tools {
+			if t.Server == name {
+				count++
+			}
+		}
+		payload.MCP = append(payload.MCP, ipc.UIMCPServer{Name: name, Tools: count, Sampling: sc.Sampling})
+	}
+	payload.Projects = append(payload.Projects, ipc.UIProject{Name: "default", Path: h.activeWS().path, Active: h.active == "default"})
+	for name, path := range h.cfg.projects {
+		payload.Projects = append(payload.Projects, ipc.UIProject{Name: name, Path: path, Active: h.active == name})
+	}
+	return payload
+}
+
 func (h *serveHandler) Snapshot(id string) (ipc.Snapshot, *ipc.RPCError) {
+	ws := h.wsFor(id)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	st := h.open[id]
+	st := ws.open[id]
 	if st == nil {
 		return ipc.Snapshot{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: "session not open: " + id}
 	}
@@ -598,7 +780,11 @@ func serveCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	h.engine.SetApprover(h) // approvals ride the protocol
+	h.activeWS().engine.SetApprover(h) // approvals ride the protocol
+	// background-job output streams to every client (workspace-tagged)
+	h.activeWS().engine.Tools.Env().SetJobNotifier(func(jobID, chunk string) {
+		h.emitTurn("", ipc.NotifyJobOutput, map[string]any{"jobId": jobID, "chunk": chunk, "workspace": "default"})
+	})
 	ctx, stop := signal.NotifyContext(stdctx.Background(), os.Interrupt)
 	defer stop()
 

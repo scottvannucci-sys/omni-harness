@@ -5,6 +5,24 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Projects/workspaces** — configure named workspaces
+  (`"projects": { "alpha": "C:/path/to/alpha" }`) and switch between them
+  from the GUI sidebar (**projects** section) or the new
+  `workspace.list`/`workspace.switch` RPCs. Each workspace gets its own
+  engine (built lazily on first switch), its own session store
+  (`<path>/.omni/sessions`), its own `omni.md` instructions, and its own
+  tool root — session ids route to their owning workspace regardless of
+  which is active. Verified live: per-store isolation and per-workspace
+  instructions. Costs documented: MCP servers are re-registered per
+  workspace engine.
+- **GUI overhaul: modern app shell** — the web GUI is now a full application
+  layout like contemporary harness UIs: a **left sidebar** (brand + model
+  chip, open **sessions**, **recent** sessions, **tools** with permission
+  badges, **MCP servers** with tool counts and sampling state, endpoint
+  footer), a centered chat column with a slim **topbar** (session chip,
+  tok/s, context-usage meter) and a rounded composer. Still one embedded
+  page: zero dependencies, no build step, no assets on disk; the sidebar
+  catalog is injected at serve time (`window.__OMNI_TOOLS__`), no new RPC.
 - **OS process sandbox** — every `run_command` process (foreground and
   background jobs) runs inside a Windows Job Object: **kill-on-close reaps
   the whole spawned tree** when the command completes, is interrupted, or is
@@ -53,6 +71,11 @@ All notable changes to omni-harness. Dates are 2026.
   servers degrade when sampling is off.
 
 ### Fixed
+- **MCP sampling config flag was never wired** — `mcp.servers.<name>.sampling`
+  existed in the schema but did nothing; it now installs a provider-backed
+  sampler (server `systemPrompt` honored, `maxTokens` capped at 4096) and
+  `omni doctor` shows "sampling ON". Verified end-to-end: a server's
+  `sampling/createMessage` was answered by the live model.
 - **MCP server `env` config was ignored** — `Start()` accepted `Env` but never
   applied it to the child process; npx-based servers in restricted
   environments (npm cache EPERM) now work via

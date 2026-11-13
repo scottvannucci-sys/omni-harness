@@ -1,58 +1,243 @@
 package ipc
 
-// indexHTML is the omni web GUI: a single vanilla-JS page, no build step,
-// no dependencies — a pure protocol client over /rpc + /events. Embedded so
-// `omni serve --http` needs no assets on disk.
+// Embedded web GUI (served by `omni serve --http`): a modern app shell —
+// left sidebar (sessions, recent, tools, MCP servers), centered chat
+// column with a slim topbar and rounded composer. Everything is a single
+// hand-rolled HTML/CSS/JS page embedded in the binary: no assets on disk,
+// no dependencies, no build step (DECISIONS #29). The __OMNI_TOOLS_JSON__
+// placeholder is replaced at serve time with the tool/MCP catalog.
 
 const indexHTML = `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>omni — agent harness</title>
+<title>omni</title>
 <style>
-  :root { --bg:#141416; --fg:#d7d7db; --dim:#6a6a72; --ok:#7ec699; --warn:#e5c07b; --err:#e06c75; --accent:#61afef; }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 ui-monospace,Consolas,monospace; display:flex; flex-direction:column; height:100vh; }
-  header { padding:8px 14px; border-bottom:1px solid #26262b; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:flex; gap:10px; align-items:center; }
-header #hdr { flex:1; overflow:hidden; text-overflow:ellipsis; }
-header select, header button { background:#1e1e22; color:var(--fg); border:1px solid #33333a; font:12px ui-monospace,Consolas,monospace; padding:2px 6px; cursor:pointer; max-width:340px; }
-  #log { flex:1; overflow-y:auto; padding:10px 14px; }
-  .row { margin:2px 0; white-space:pre-wrap; word-break:break-word; }
-  #tabs { display:flex; gap:4px; padding:4px 14px 0; border-bottom:1px solid #26262b; overflow-x:auto; }
-  .tab { background:#1e1e22; color:var(--dim); border:1px solid #33333a; border-bottom:none; font:12px ui-monospace,Consolas,monospace; padding:3px 10px; cursor:pointer; white-space:nowrap; }
-  .tab.active { color:var(--fg); background:#26262b; }
-  #log { flex:1; overflow-y:auto; padding:10px 14px; }
-  .logview { display:none; }
+  :root {
+    --bg:#131316; --side:#191920; --panel:#202028; --line:#2a2a33;
+    --text:#e9e9ec; --dim:#9b9ba6; --accent:#7c8cff; --accent2:#5a6bd8;
+    --ok:#58d38c; --warn:#e8b45a; --err:#e86a6a; --radius:10px;
+  }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+    font:14px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif; }
+  #app { display:flex; height:100vh; }
+
+  /* ── sidebar ── */
+  #side { width:252px; min-width:252px; background:var(--side); border-right:1px solid var(--line);
+    display:flex; flex-direction:column; overflow-y:auto; }
+  .brand { display:flex; align-items:center; gap:8px; padding:14px 14px 10px; font-weight:600; font-size:15px; }
+  .brand .dot { width:10px; height:10px; border-radius:50%; background:var(--accent);
+    box-shadow:0 0 8px var(--accent); }
+  .chip { margin-left:auto; font-size:11px; color:var(--dim); background:var(--panel);
+    border:1px solid var(--line); border-radius:20px; padding:1px 8px; max-width:120px;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .sect { padding:12px 14px 4px; font-size:10px; letter-spacing:.12em; text-transform:uppercase;
+    color:var(--dim); }
+  .sideitem { display:block; width:calc(100% - 16px); margin:1px 8px; padding:5px 10px; text-align:left;
+    background:none; border:none; border-radius:8px; color:var(--text); font:inherit; font-size:13px;
+    cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .sideitem:hover { background:var(--panel); }
+  .sideitem.active { background:var(--panel); color:var(--accent); }
+  .sideitem .sub { color:var(--dim); font-size:11px; margin-left:6px; }
+  .sidebtn { display:block; width:calc(100% - 16px); margin:4px 8px; padding:6px 10px; text-align:left;
+    background:none; border:1px dashed var(--line); border-radius:8px; color:var(--dim);
+    font:inherit; font-size:13px; cursor:pointer; }
+  .sidebtn:hover { color:var(--accent); border-color:var(--accent); }
+  .toolrow { display:flex; align-items:center; gap:6px; padding:2px 14px; font-size:12px; color:var(--text); }
+  .toolrow .tname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .badge { margin-left:auto; flex:none; font-size:10px; border-radius:8px; padding:0 6px;
+    border:1px solid var(--line); color:var(--dim); }
+  .badge.r { color:var(--ok); border-color:#2e5c42; }
+  .badge.m { color:var(--accent); border-color:#3d4a8c; }
+  .toolscroll { max-height:180px; overflow-y:auto; }
+  .foot { margin-top:auto; padding:10px 14px; font-size:11px; color:var(--dim);
+    border-top:1px solid var(--line); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  /* ── main column ── */
+  #main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #topbar { display:flex; align-items:center; gap:12px; padding:10px 18px;
+    border-bottom:1px solid var(--line); color:var(--dim); font-size:12px; }
+  #hdr { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .meterwrap { margin-left:auto; width:140px; height:6px; background:var(--panel);
+    border-radius:4px; overflow:hidden; flex:none; }
+  #meter { display:block; height:100%; width:0; background:var(--accent); border-radius:4px;
+    transition:width .4s ease; }
+  #tokrate { flex:none; }
+
+  #log { flex:1; overflow-y:auto; padding:18px 0; }
+  .logview { display:none; max-width:860px; margin:0 auto; padding:0 24px; }
   .logview.active { display:block; }
-  .mdcode { background:#1a1a1e; border:1px solid #2a2a30; padding:8px 10px; margin:6px 0; overflow-x:auto; white-space:pre; font-size:13px; }
-  .mdh { font-weight:bold; margin:8px 0 2px; }
+  .row { margin:4px 0; white-space:pre-wrap; word-break:break-word; }
+  .pref { font-family:ui-monospace,Consolas,monospace; font-size:12px; color:var(--dim); }
+  .row.ok { color:var(--ok); } .row.warn { color:var(--warn); } .row.err { color:var(--err); }
+  .row.dim { color:var(--dim); font-size:13px; }
+  .mdcode { background:#17171c; border:1px solid var(--line); border-radius:8px; padding:10px 12px;
+    margin:6px 0; overflow-x:auto; white-space:pre; font:13px ui-monospace,Consolas,monospace; }
+  .mdh { font-weight:600; margin:10px 0 2px; }
   .row ul, .row ol { margin:2px 0; padding-left:22px; }
-  .row code { background:#1a1a1e; padding:1px 4px; border-radius:3px; }
-  .pref { color:var(--dim); user-select:none; }
-  .dim { color:var(--dim); }
-  .ok { color:var(--ok); } .err { color:var(--err); } .warn { color:var(--warn); }
-  form { display:flex; border-top:1px solid #26262b; }
-  #in { flex:1; background:transparent; border:0; outline:0; color:var(--fg); font:inherit; padding:12px 14px; }
-  #send { background:transparent; border:0; color:var(--accent); font:inherit; padding:0 18px; cursor:pointer; }
-  .banner { background:#3a1d20; color:var(--err); padding:8px 14px; border-top:1px solid #26262b; display:none; }
-  .banner button { float:right; margin-left:8px; background:#5c2a2f; color:var(--fg); border:0; padding:2px 10px; cursor:pointer; font:inherit; }
+  .row code { background:#17171c; border:1px solid var(--line); padding:0 4px; border-radius:4px;
+    font:12px ui-monospace,Consolas,monospace; }
+
+  .banner { display:none; max-width:860px; margin:0 auto 8px; padding:10px 14px;
+    background:#2a2417; border:1px solid #5c4d22; border-radius:var(--radius); }
+  #approvalText { color:var(--warn); }
+  .banner button { background:var(--panel); color:var(--text); border:1px solid var(--line);
+    border-radius:8px; font:inherit; font-size:12px; padding:3px 12px; cursor:pointer; margin-left:6px; }
+  .banner button:hover { border-color:var(--accent); }
+
+  #f { display:flex; gap:8px; max-width:860px; margin:0 auto; width:calc(100% - 48px); padding-bottom:4px; }
+  #in { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:12px;
+    color:var(--text); font:inherit; padding:11px 14px; outline:none; }
+  #in:focus { border-color:var(--accent); }
+  #send { background:var(--accent2); color:#fff; border:none; border-radius:12px; font:inherit;
+    padding:0 20px; cursor:pointer; }
+  #send:hover { background:var(--accent); }
+  .hint { max-width:860px; margin:0 auto; width:calc(100% - 48px); padding:4px 4px 12px;
+    color:var(--dim); font-size:11px; text-align:center; }
 </style>
 </head>
 <body>
-<header>
-  <span id="hdr">omni — connecting…</span>
-  <button id="newBtn" title="start a new session">+ new</button>
-</header>
-<div id="tabs"></div>
-<div id="log"></div>
-<div class="banner" id="approval">
-  <span id="approvalText"></span>
-  <button onclick="respond('allow_once', banner.dataset.sid)">once</button>
-  <button onclick="respond('allow_session', banner.dataset.sid)">session</button>
-  <button onclick="respond('deny', banner.dataset.sid)">deny</button>
+<div id="app">
+  <aside id="side">
+    <div class="brand"><span class="dot"></span>omni<span class="chip" id="modelChip">…</span></div>
+    <div class="sect">projects</div>
+    <div id="projList"></div>
+    <div class="sect">sessions</div>
+    <div id="openList"></div>
+    <button id="newBtn" class="sidebtn">+ new session</button>
+    <div class="sect">recent</div>
+    <div id="recentList"></div>
+    <div class="sect">tools</div>
+    <div id="toolsList" class="toolscroll"></div>
+    <div class="sect">mcp servers</div>
+    <div id="mcpList"></div>
+    <div class="foot" id="sideFoot">omni</div>
+  </aside>
+  <main id="main">
+    <div id="topbar">
+      <span id="hdr">omni — connecting…</span>
+      <span class="meterwrap"><span id="meter"></span></span>
+      <span id="tokrate"></span>
+    </div>
+    <div id="log"></div>
+    <div class="banner" id="approval">
+      <span id="approvalText"></span>
+      <button onclick="respond('allow_once', banner.dataset.sid)">once</button>
+      <button onclick="respond('allow_session', banner.dataset.sid)">session</button>
+      <button onclick="respond('deny', banner.dataset.sid)">deny</button>
+    </div>
+    <form id="f"><input id="in" autocomplete="off" placeholder="Type a task, Enter to run"><button id="send">run</button></form>
+    <div class="hint">enter to run · ↑/↓ input history · approvals appear above the composer</div>
+  </main>
 </div>
-<form id="f"><input id="in" autocomplete="off" placeholder="type a task, Enter to run"><button id="send">run</button></form>
+<script>window.__OMNI_TOOLS__ = __OMNI_TOOLS_JSON__;</script>
 <script>
+// server-injected catalog for the sidebar (see ipc/http.go renderIndex)
+const CATALOG = window.__OMNI_TOOLS__ || {tools: [], mcp: []};
+const hdr = document.getElementById('hdr'), modelChip = document.getElementById('modelChip'),
+      meter = document.getElementById('meter'), tokrate = document.getElementById('tokrate'),
+      banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
+      form = document.getElementById('f'), input = document.getElementById('in'),
+      openList = document.getElementById('openList'), recentList = document.getElementById('recentList'),
+      toolsList = document.getElementById('toolsList'), mcpList = document.getElementById('mcpList'),
+      projList = document.getElementById('projList'),
+      sideFoot = document.getElementById('sideFoot');
+let nextId = 1, hdrBase = 'omni';
+
+// ── per-session views (multi-session GUI, v1.1) ─────────────────────────
+// Each open session owns a hidden log div and its own input history; the
+// sidebar lists them. Notifications carry sessionId and route themselves.
+const views = {};            // sid → {el, streamEl, inputHistory, historyPos}
+let activeSid = null;
+
+function viewOf(sid) {
+  if (!views[sid]) {
+    const el = document.createElement('div');
+    el.className = 'logview';
+    document.getElementById('log').appendChild(el);
+    views[sid] = {el, streamEl: null, inputHistory: [], historyPos: -1};
+  }
+  return views[sid];
+}
+
+function renderSidebar() {
+  // open sessions
+  openList.innerHTML = '';
+  for (const sid of Object.keys(views)) {
+    const b = document.createElement('button');
+    b.className = 'sideitem' + (sid === activeSid ? ' active' : '');
+    b.textContent = sid.slice(0, 13);
+    b.onclick = () => switchSession(sid);
+    openList.appendChild(b);
+  }
+  // projects/workspaces
+  projList.innerHTML = '';
+  for (const pr of (CATALOG.projects || [])) {
+    const b = document.createElement('button');
+    b.className = 'sideitem' + (pr.active ? ' active' : '');
+    b.textContent = pr.name;
+    b.title = pr.path;
+    b.onclick = async () => {
+      if (pr.active) return;
+      b.textContent = pr.name + ' …';
+      try {
+        await rpc('workspace.switch', {name: pr.name});
+        row('▸', 'switched to workspace ' + pr.name + ' (' + pr.path + ')', 'dim');
+        await renderRecent(); // session lists are per-workspace
+        renderSidebar();      // active highlight
+      } catch (e) {
+        b.textContent = pr.name;
+        row('▸', 'workspace switch failed: ' + e.message, 'err');
+      }
+    };
+    projList.appendChild(b);
+  }
+  // tools
+  toolsList.innerHTML = '';
+  for (const t of CATALOG.tools) {
+    const d = document.createElement('div');
+    d.className = 'toolrow';
+    const n = document.createElement('span'); n.className = 'tname'; n.textContent = t.name; n.title = t.description || t.name;
+    const b = document.createElement('span');
+    b.className = 'badge' + (t.perm === 'readonly' ? ' r' : (t.perm === 'mcp' ? ' m' : ''));
+    b.textContent = t.perm === 'readonly' ? 'ro' : (t.perm === 'mcp' ? 'mcp' : 'ask');
+    d.appendChild(n); d.appendChild(b); toolsList.appendChild(d);
+  }
+  // mcp servers
+  mcpList.innerHTML = '';
+  for (const s of CATALOG.mcp) {
+    const d = document.createElement('div');
+    d.className = 'toolrow';
+    const n = document.createElement('span'); n.className = 'tname'; n.textContent = s.name;
+    const b = document.createElement('span'); b.className = 'badge';
+    b.textContent = s.tools + ' tools' + (s.sampling ? ' · sampling' : '');
+    d.appendChild(n); d.appendChild(b); mcpList.appendChild(d);
+  }
+  if (!CATALOG.mcp.length) {
+    const d = document.createElement('div'); d.className = 'toolrow';
+    d.innerHTML = '<span class="tname" style="color:var(--dim)">none configured</span>';
+    mcpList.appendChild(d);
+  }
+}
+
+async function renderRecent() {
+  try {
+    const sessions = (await rpc('session.list', {})).sessions || [];
+    recentList.innerHTML = '';
+    for (const s of sessions.slice(0, 12)) {
+      const b = document.createElement('button');
+      b.className = 'sideitem';
+      b.textContent = s.id.slice(0, 10);
+      const sub = document.createElement('span'); sub.className = 'sub';
+      sub.textContent = (s.firstTask || '').slice(0, 16);
+      b.appendChild(sub);
+      b.onclick = () => switchSession(s.id);
+      recentList.appendChild(b);
+    }
+  } catch {}
+}
+
 // ── tiny markdown renderer (stdlib-free, v1.1 Tier-2) ───────────────────
 // Handles: fenced code blocks, inline code spans, **bold**, *italic*,
 // headings, bullet/numbered lists, paragraphs. Everything is HTML-escaped
@@ -110,42 +295,6 @@ function mdToHtml(src) {
 }
 // ── end markdown ────────────────────────────────────────────────────────
 
-const log = document.getElementById('log'), hdr = document.getElementById('hdr'),
-      banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
-      form = document.getElementById('f'), input = document.getElementById('in'),
-      tabsEl = document.getElementById('tabs'), newBtn = document.getElementById('newBtn');
-let nextId = 1, pending = {};
-
-// ── per-session views (multi-session GUI, v1.1) ─────────────────────────
-// Each open session owns a hidden log div and its own input history; tabs
-// switch between them. Notifications carry sessionId and route themselves.
-const views = {};            // sid → {el, streamEl, inputHistory, historyPos}
-let activeSid = null;
-
-function viewOf(sid) {
-  if (!views[sid]) {
-    const el = document.createElement('div');
-    el.className = 'logview';
-    log.appendChild(el);
-    views[sid] = {el, streamEl: null, inputHistory: [], historyPos: -1};
-  }
-  return views[sid];
-}
-function renderTabs() {
-  tabsEl.innerHTML = '';
-  for (const sid of Object.keys(views)) {
-    const b = document.createElement('button');
-    b.className = 'tab' + (sid === activeSid ? ' active' : '');
-    b.textContent = sid.slice(0, 13);
-    b.onclick = () => switchSession(sid);
-    tabsEl.appendChild(b);
-  }
-  const plus = document.createElement('button');
-  plus.className = 'tab'; plus.textContent = '+'; plus.title = 'open another session';
-  plus.onclick = () => newSession();
-  tabsEl.appendChild(plus);
-}
-
 function row(prefix, text, cls, sid) {
   if (sid === undefined) sid = activeSid;
   const v = viewOf(sid);
@@ -156,7 +305,7 @@ function row(prefix, text, cls, sid) {
   if (prefix.trim() === 'omni' && !cls) t.innerHTML = mdToHtml(text);
   else t.textContent = text;
   d.appendChild(p); d.appendChild(t); v.el.appendChild(d);
-  if (sid === activeSid) v.el.parentElement.scrollTop = v.el.parentElement.scrollHeight;
+  if (sid === activeSid) scrollBottom(v);
 }
 function stream(text, sid) {
   if (sid === undefined) sid = activeSid;
@@ -168,14 +317,18 @@ function stream(text, sid) {
     d.appendChild(p); d.appendChild(t); v.el.appendChild(d);
     v.streamEl = t;
   } else { v.streamEl.textContent += text; }
-  if (sid === activeSid) v.el.parentElement.scrollTop = v.el.parentElement.scrollHeight;
+  if (sid === activeSid) scrollBottom(v);
 }
 function closeStream(sid) {
   if (sid === undefined) sid = activeSid;
   const v = viewOf(sid);
   v.streamEl = null;
   v.el.appendChild(document.createElement('div'));
-  if (sid === activeSid) v.el.parentElement.scrollTop = v.el.parentElement.scrollHeight;
+  if (sid === activeSid) scrollBottom(v);
+}
+function scrollBottom(v) {
+  const logEl = document.getElementById('log');
+  logEl.scrollTop = logEl.scrollHeight;
 }
 
 async function rpc(method, params) {
@@ -233,15 +386,15 @@ function handleNotif(n) {
       closeStream(sid);
       const cls = p.reason === 'done' ? 'ok' : (p.reason === 'interrupted' ? 'warn' : (p.error ? 'err' : 'warn'));
       row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : '') + ' · ' + (p.durationMs || 0) + 'ms · tokens ' + (p.tokensIn || 0) + '/' + (p.tokensOut || 0), cls, sid);
+      renderRecent();
       break;
     case 'usage':
       if (sid && sid !== activeSid) break; // telemetry belongs to the visible tab
-      const ctxS = p.windowTokens > 0 ? (p.contextTokens/1000).toFixed(1) + 'k / ' + (p.windowTokens/1000).toFixed(0) + 'k' : (p.contextTokens/1000).toFixed(1) + 'k';
-      hdr.textContent = hdrBase + ' · session ' + (activeSid || '').slice(0, 8) + ' · ' + (p.tokPerSec || 0).toFixed(1) + ' tok/s · ctx ' + ctxS;
+      meter.style.width = p.windowTokens > 0 ? Math.min(100, p.contextTokens / p.windowTokens * 100) + '%' : '0';
+      tokrate.textContent = (p.tokPerSec || 0).toFixed(1) + ' tok/s';
       break;
   }
 }
-let hdrBase = 'omni';
 function firstLine(s) { return s.split('\n')[0].slice(0, 100); }
 
 const es = new EventSource('/events');
@@ -250,11 +403,15 @@ es.onerror = () => { hdr.textContent = 'omni — event stream lost (reconnecting
 
 // boot: the GUI NEVER has a null session — reload auto-resumes the most
 // recent one (reload-and-continue is the default), or creates one. More
-// sessions open as tabs on demand.
+// sessions open as sidebar entries on demand.
 async function boot() {
   try {
     const init = await rpc('initialize', {protocol: 1, client: 'web-gui'});
-    hdrBase = 'omni — ' + (init.model || '?') + ' @ ' + (init.baseUrl || '');
+    hdrBase = init.model || 'omni';
+    modelChip.textContent = hdrBase;
+    sideFoot.textContent = 'omni @ ' + (init.baseUrl || '').replace(/^https?:\/\//, '');
+    renderSidebar();
+    renderRecent();
     const sessions = (await rpc('session.list', {})).sessions || [];
     if (sessions.length) await switchSession(sessions[0].id);
     else await newSession();
@@ -290,12 +447,12 @@ async function switchSession(id) {
   }
   activeSid = id;
   for (const [sid, v] of Object.entries(views)) v.el.className = 'logview' + (sid === id ? ' active' : '');
-  renderTabs();
-  hdr.textContent = hdrBase + ' · session ' + id.slice(0, 8);
+  renderSidebar();
+  hdr.textContent = 'session ' + id.slice(0, 8);
   banner.style.display = 'none';
 }
 
-newBtn.onclick = () => newSession();
+document.getElementById('newBtn').onclick = () => newSession();
 
 async function newSession() {
   try {
@@ -303,6 +460,7 @@ async function newSession() {
     viewOf(res.sessionId);
     await switchSession(res.sessionId);
     row('▸', 'new session ' + res.sessionId, 'dim', res.sessionId);
+    renderRecent();
   } catch (e) { row('▸', e.message, 'err'); }
 }
 boot();

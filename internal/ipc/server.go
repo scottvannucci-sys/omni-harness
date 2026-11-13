@@ -341,6 +341,28 @@ func (s *Server) dispatch(req *Request) {
 		}
 		snap, rpcErr := s.h.Snapshot(p.SessionID)
 		respond(SnapshotResult{Snapshot: snap}, rpcErr)
+	case "workspace.list":
+		if hs, ok := s.h.(interface{ WorkspaceList() WorkspaceListResult }); ok {
+			respond(hs.WorkspaceList(), nil)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "workspace.list not supported by this handler"})
+	case "workspace.switch":
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			WorkspaceSwitch(string) (WorkspaceSwitchResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.WorkspaceSwitch(p.Name)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "workspace.switch not supported by this handler"})
 	default:
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method: " + req.Method})
 	}
@@ -348,6 +370,22 @@ func (s *Server) dispatch(req *Request) {
 
 type SnapshotResult struct {
 	Snapshot Snapshot `json:"snapshot"`
+}
+
+// WorkspaceInfo is one configured workspace.
+type WorkspaceInfo struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type WorkspaceListResult struct {
+	Workspaces []WorkspaceInfo `json:"workspaces"`
+	Active     string          `json:"active"`
+}
+
+type WorkspaceSwitchResult struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
 }
 
 // Emit serializes and writes one notification on this connection. Errors

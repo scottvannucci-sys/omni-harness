@@ -83,6 +83,8 @@ thinking (dimmed, or live with `-v`), and telemetry (`25.2 tok/s · ctx 10.6k/1.
 | Process sandbox | every command runs in a Job Object — spawned trees die with their command (kill-on-close), per-process memory cap; `safety.sandbox: false` to disable |
 | Web lookups | the model fetches pages with the read-only `web_fetch` tool — no approval, no curl; text/JSON only |
 | Review mode | `safety.review_edits: true` routes file edits through approval with the diff shown in the prompt/banner |
+| Projects/workspaces | `"projects": { "alpha": "C:/path/to/alpha" }` — switch from the GUI sidebar; each workspace has its own sessions, `omni.md`, and tool root |
+| Web GUI | `omni serve --http 127.0.0.1:8460` — modern app shell: sidebar (projects, sessions, tools, MCP servers), centered chat, markdown rendering, live telemetry, session tabs; token auth on first open |
 | Background jobs, live | started with `background:true`, output streams into every surface (`[job-001] …`) while the job runs; `job_output`/`job_kill` from the model |
 | Input comfort | chat: trailing `\` for multi-line prompts, `/history` + `/h<N>` recall; TUI/GUI: ↑/↓ recall; GUI: session dropdown + New |
 

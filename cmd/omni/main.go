@@ -110,6 +110,62 @@ func newProvider(c cfg) provider.Provider {
 	return provider.NewOpenAI(c.OpenAIConfig)
 }
 
+// engineSampler returns an mcp.SampleFunc backed by the engine's provider:
+// server messages map to canonical messages (server system prompt honored),
+// maxTokens is capped at 4096 (a server cannot demand unlimited generation
+// through us), and text streams until done. Provider errors surface as the
+// sampler's error (the client turns them into JSON-RPC errors so servers
+// degrade gracefully).
+func engineSampler(eng *engine.Engine, server string) mcp.SampleFunc {
+	return func(req mcp.SampleRequest) (string, error) {
+		maxTok := req.MaxTokens
+		if maxTok <= 0 || maxTok > 4096 {
+			maxTok = 4096
+		}
+		msgs := make([]provider.Message, 0, len(req.Messages)+1)
+		if req.SystemPrompt != "" {
+			msgs = append(msgs, provider.Message{Role: provider.RoleSystem, Content: req.SystemPrompt})
+		}
+		for _, m := range req.Messages {
+			role := provider.RoleUser
+			if m.Role == "assistant" {
+				role = provider.RoleAssistant
+			}
+			msgs = append(msgs, provider.Message{Role: role, Content: m.Text})
+		}
+		if len(msgs) == 0 {
+			return "", fmt.Errorf("sampling request carried no messages")
+		}
+		stream, err := eng.Provider.Stream(context.Background(), msgs, nil)
+		if err != nil {
+			return "", err
+		}
+		var text string
+		for ev := range stream {
+			switch ev.Kind {
+			case provider.EventDelta:
+				text += ev.Text
+				if len(text) > maxTok*4 { // ~chars cap; provider has no maxTokens knob
+					text = text[:maxTok*4]
+					return text, nil
+				}
+			case provider.EventDone:
+				return strings.TrimSpace(text), nil
+			case provider.EventError:
+				return "", ev.Err
+			}
+		}
+		return strings.TrimSpace(text), nil
+	}
+}
+
+func samplingSuffix(on bool) string {
+	if on {
+		return " [sampling on]"
+	}
+	return ""
+}
+
 // newEngineFor builds the engine with builtin tools rooted at workDir,
 // context-window management enabled (config value or auto-discovered from
 // the endpoint), the model-driven rolling summarizer installed, and the
@@ -175,11 +231,15 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 			client.Close()
 			return nil, fmt.Errorf("mcp %q: %v", name, err)
 		}
-		fmt.Fprintf(os.Stderr, "▸ mcp %s: %d tool(s): %s\n", name, len(names), strings.Join(names, ", "))
+		if sc.Sampling {
+			// opt-in server-initiated sampling (DECISIONS #25): this server
+			// may ask our model for completions, answered by the provider
+			client.SetSampler(engineSampler(eng, name))
+		}
+		fmt.Fprintf(os.Stderr, "▸ mcp %s: %d tool(s)%s: %s\n", name, len(names), samplingSuffix(sc.Sampling), strings.Join(names, ", "))
 	}
 	eng.SetContextWindow(discoverContextWindow(c), c.reserveOutput)
 	eng.SetSummarizer(engine.NewRawSummarizer(c.OpenAIConfig))
-
 	// skills: workspace skills/ shadows user-level ~/.omni-harness/skills
 	// (catalog joins the prompt AND load_skill joins the registry — a catalog
 	// without its tool sends the model hunting through the filesystem)

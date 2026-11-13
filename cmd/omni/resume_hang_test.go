@@ -28,22 +28,25 @@ func newTestServeHandlerWithDir(t *testing.T) *serveHandler {
 		t.Fatal(err)
 	}
 	eng.Provider = &provider.Fake{}
-	h := &serveHandler{cfg: c, engine: eng, open: map[string]*serveSession{}}
+	def := &wsState{name: "default", path: t.TempDir(), sessionsDir: c.sessionsDir, engine: eng, open: map[string]*serveSession{}}
+	h := &serveHandler{cfg: c, ws: map[string]*wsState{"default": def}, active: "default", sid2ws: map[string]string{}}
 	h.info = ipc.InitializeResult{Protocol: ipc.ProtocolVersion, Server: "test", Model: "fake"}
 	return h
 }
 
-// openTestSession registers a created session with the handler (the
-// multi-session equivalent of the old single h.sess field).
+// openTestSession registers a created session with the handler's default
+// workspace (the multi-workspace equivalent of the old single h.sess field).
 func openTestSession(t *testing.T, h *serveHandler) *session.Session {
 	t.Helper()
-	sess, err := session.Create(h.cfg.sessionsDir)
+	ws := h.activeWS()
+	sess, err := session.Create(ws.sessionsDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { sess.Close() })
 	h.mu.Lock()
-	h.open[sess.ID] = &serveSession{sess: sess}
+	ws.open[sess.ID] = &serveSession{sess: sess}
+	h.sid2ws[sess.ID] = ws.name
 	h.mu.Unlock()
 	return sess
 }
@@ -79,10 +82,10 @@ func TestSessionResumeTornLastLine(t *testing.T) {
 	}
 	// the torn line must be skipped, the intact message kept
 	h.mu.Lock()
-	st := h.open[id]
+	wsName := h.sid2ws[id]
 	n := 0
-	if st != nil {
-		n = len(st.sess.Messages)
+	if ws := h.ws[wsName]; ws != nil && ws.open[id] != nil {
+		n = len(ws.open[id].sess.Messages)
 	}
 	h.mu.Unlock()
 	if n != 1 {
@@ -96,12 +99,15 @@ func closeHandlerSessions(t *testing.T, h *serveHandler) {
 	t.Helper()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, st := range h.open {
-		if st.sess != nil {
-			st.sess.Close()
+	for _, ws := range h.ws {
+		for _, st := range ws.open {
+			if st.sess != nil {
+				st.sess.Close()
+			}
 		}
+		ws.open = map[string]*serveSession{}
 	}
-	h.open = map[string]*serveSession{}
+	h.sid2ws = map[string]string{}
 }
 
 func TestSessionResumeWhileTurnRunning(t *testing.T) {
@@ -112,7 +118,7 @@ func TestSessionResumeWhileTurnRunning(t *testing.T) {
 		h.Interrupt()
 		closeHandlerSessions(t, h)
 	})
-	h.engine.Provider = &neverEndingProvider{}
+	h.activeWS().engine.Provider = &neverEndingProvider{}
 	sess := openTestSession(t, h)
 	em := &recordingEmitter{}
 	h.Attach(em)
@@ -126,7 +132,7 @@ func TestSessionResumeWhileTurnRunning(t *testing.T) {
 	deadline := time.After(5 * time.Second)
 	for {
 		h.mu.Lock()
-		st := h.open[sess.ID]
+		st := h.ws["default"].open[sess.ID]
 		running := st != nil && st.activeRunning
 		h.mu.Unlock()
 		if running {
@@ -163,7 +169,7 @@ func TestMultiSessionConcurrentTurns(t *testing.T) {
 	})
 	// a provider whose stream ends only when the context is canceled: both
 	// turns stay running until we cancel one of them
-	h.engine.Provider = &neverEndingProvider{}
+	h.activeWS().engine.Provider = &neverEndingProvider{}
 	s1 := openTestSession(t, h)
 	s2 := openTestSession(t, h)
 	em := &recordingEmitter{}
@@ -179,8 +185,9 @@ func TestMultiSessionConcurrentTurns(t *testing.T) {
 	deadline := time.After(5 * time.Second)
 	for {
 		h.mu.Lock()
-		r1 := h.open[s1.ID] != nil && h.open[s1.ID].activeRunning
-		r2 := h.open[s2.ID] != nil && h.open[s2.ID].activeRunning
+		ws := h.ws["default"]
+		r1 := ws.open[s1.ID] != nil && ws.open[s1.ID].activeRunning
+		r2 := ws.open[s2.ID] != nil && ws.open[s2.ID].activeRunning
 		h.mu.Unlock()
 		if r1 && r2 {
 			break
@@ -219,7 +226,7 @@ func TestSubmitTurnSecondCallRejectsFast(t *testing.T) {
 		h.Interrupt()
 		closeHandlerSessions(t, h)
 	})
-	h.engine.Provider = &neverEndingProvider{}
+	h.activeWS().engine.Provider = &neverEndingProvider{}
 	sess := openTestSession(t, h)
 	em := &recordingEmitter{}
 	h.Attach(em)
@@ -232,7 +239,7 @@ func TestSubmitTurnSecondCallRejectsFast(t *testing.T) {
 	deadline := time.After(5 * time.Second)
 	for {
 		h.mu.Lock()
-		st := h.open[sess.ID]
+		st := h.ws["default"].open[sess.ID]
 		running := st != nil && st.activeRunning
 		h.mu.Unlock()
 		if running {

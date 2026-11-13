@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 )
 
@@ -130,5 +131,49 @@ func (t *HTTPTransport) handleIndex(w http.ResponseWriter, r *http.Request) {
 	// the GUI ships inside the binary; a stale cached page would silently
 	// miss new features — browsers must revalidate every load
 	w.Header().Set("Cache-Control", "no-store")
-	w.Write([]byte(indexHTML))
+	w.Write([]byte(t.renderIndex()))
+}
+
+// renderIndex injects server-side facts (tool catalog, MCP servers) into
+// the embedded page for the sidebar, via the optional UIToolsInfo handler
+// capability. Servers without the capability get an empty dataset.
+func (t *HTTPTransport) renderIndex() string {
+	payload := UIToolsPayload{Tools: []UITool{}, MCP: []UIMCPServer{}}
+	if info, ok := t.h.(interface{ UIToolsInfo() UIToolsPayload }); ok {
+		payload = info.UIToolsInfo()
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		b = []byte(`{"tools":[],"mcp":[]}`)
+	}
+	return strings.Replace(indexHTML, "__OMNI_TOOLS_JSON__", string(b), 1)
+}
+
+// UITool is one sidebar tool entry.
+type UITool struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Perm        string `json:"perm"` // readonly | approval-required
+	Server      string `json:"server,omitempty"`
+}
+
+// UIMCPServer is one sidebar MCP server entry.
+type UIMCPServer struct {
+	Name     string `json:"name"`
+	Tools    int    `json:"tools"`
+	Sampling bool   `json:"sampling"`
+}
+
+// UIProject is one sidebar workspace entry.
+type UIProject struct {
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Active bool   `json:"active"`
+}
+
+// UIToolsPayload is the injected dataset (window.__OMNI_TOOLS__).
+type UIToolsPayload struct {
+	Tools    []UITool      `json:"tools"`
+	MCP      []UIMCPServer `json:"mcp"`
+	Projects []UIProject   `json:"projects"`
 }
