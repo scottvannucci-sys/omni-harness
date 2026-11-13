@@ -696,13 +696,37 @@ func oneLine(s string) string {
 
 // ---- http auth (v1.1) ----
 
+// httpTokenPath pins the token next to the config (~/.omni-harness) —
+// a cwd-relative path made the token depend on the launch directory, so a
+// browser cookie and a server started elsewhere silently diverged (found
+// in the field, v1.1).
+func httpTokenPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".omni-harness", "http-token"), nil
+}
+
 // loadOrCreateToken returns the persisted HTTP token, creating it on first
-// use (.omni/http-token, 0600). Restarting serve reuses the token so saved
-// browser cookies keep working.
+// use. Restarting serve reuses the token so saved browser cookies keep
+// working; a legacy cwd-relative token is adopted if present (migration).
 func loadOrCreateToken() (string, error) {
-	path := filepath.Join(".omni", "http-token")
+	path, err := httpTokenPath()
+	if err != nil {
+		return "", err
+	}
 	if b, err := os.ReadFile(path); err == nil {
 		if t := strings.TrimSpace(string(b)); t != "" {
+			return t, nil
+		}
+	}
+	// legacy location (pre-fix): adopt it so existing cookies keep working
+	if b, err := os.ReadFile(filepath.Join(".omni", "http-token")); err == nil {
+		if t := strings.TrimSpace(string(b)); t != "" {
+			if werr := os.MkdirAll(filepath.Dir(path), 0o755); werr == nil {
+				_ = os.WriteFile(path, []byte(t), 0o600)
+			}
 			return t, nil
 		}
 	}
@@ -711,7 +735,7 @@ func loadOrCreateToken() (string, error) {
 		return "", err
 	}
 	token := hex.EncodeToString(raw)
-	if err := os.MkdirAll(".omni", 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
 	if err := os.WriteFile(path, []byte(token), 0o600); err != nil {
