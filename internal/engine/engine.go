@@ -160,9 +160,10 @@ func (e *Engine) RunWithListener(l Listener, ctx stdctx.Context, sess *session.S
 // workers run with their own provider and budgets without touching the
 // workspace engine's shared configuration.
 type TurnOpts struct {
-	Provider      provider.Provider // nil = engine provider
-	MaxSteps      int               // 0 = Cfg.MaxSteps
-	MaxTurnTokens int               // 0 = Cfg.MaxTurnTokens
+	Provider        provider.Provider // nil = engine provider
+	MaxSteps        int               // 0 = Cfg.MaxSteps
+	MaxTurnTokens   int               // 0 = Cfg.MaxTurnTokens
+	ReasoningEffort string            // "" = provider default; low|medium|high|off (thinking dropdown)
 }
 
 // RunTurn is the full turn loop with per-turn overrides and event logging.
@@ -181,7 +182,7 @@ func (e *Engine) RunTurn(opts TurnOpts, l Listener, ctx stdctx.Context, sess *se
 	}
 	e.events.TurnStart(sess.ID, userText)
 	start := time.Now()
-	err := e.runTurn(p, maxSteps, maxTurnTokens, l, ctx, sess, userText)
+	err := e.runTurn(p, maxSteps, maxTurnTokens, opts.ReasoningEffort, l, ctx, sess, userText)
 	reason := "done"
 	switch {
 	case errors.Is(err, ErrInterrupted):
@@ -197,7 +198,7 @@ func (e *Engine) RunTurn(opts TurnOpts, l Listener, ctx stdctx.Context, sess *se
 	return err
 }
 
-func (e *Engine) runTurn(p provider.Provider, maxSteps, maxTurnTokens int, l Listener, ctx stdctx.Context, sess *session.Session, userText string) error {
+func (e *Engine) runTurn(p provider.Provider, maxSteps, maxTurnTokens int, effort string, l Listener, ctx stdctx.Context, sess *session.Session, userText string) error {
 	e.Cfg.defaults()
 
 	if err := sess.Append(provider.Message{Role: provider.RoleUser, Content: userText}); err != nil {
@@ -229,11 +230,20 @@ func (e *Engine) runTurn(p provider.Provider, maxSteps, maxTurnTokens int, l Lis
 		msgs := hcontext.Assemble(system, kept)
 
 		stepStart := time.Now()
-		stream, err := p.Stream(ctx, msgs, toolNames)
+		var stream <-chan provider.Event
+		var err error
+		if effort != "" {
+			if ep, ok := p.(provider.EffortProvider); ok {
+				stream, err = ep.StreamWithEffort(ctx, msgs, toolNames, effort)
+			} else {
+				stream, err = p.Stream(ctx, msgs, toolNames) // adapter can't tune effort: proceed with default
+			}
+		} else {
+			stream, err = p.Stream(ctx, msgs, toolNames)
+		}
 		if err != nil {
 			return err // adapter errors are already in the guidance register
 		}
-
 		assistant, err := e.consume(ctx, l, stream, msgs)
 		if err != nil || ctx.Err() != nil {
 			// Preserve any partial output before surfacing the failure.

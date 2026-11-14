@@ -22,6 +22,10 @@ type OpenAIConfig struct {
 	APIKey    string // sent as Bearer; dummy used when empty (vLLM/LM Studio compat)
 	Model     string // e.g. GLM-5.3-Flash
 	MaxTokens int    // optional max_tokens cap (0 = unset); used by bounded calls
+	// ReasoningEffort asks a reasoning model for low|medium|high thinking
+	// (sent as reasoning_effort; empty = omit, model default). Ignored by
+	// endpoints that don't know the field.
+	ReasoningEffort string
 }
 
 // OpenAI is a Provider over any OpenAI-dialect chat-completions endpoint.
@@ -72,6 +76,9 @@ type chatRequest struct {
 	Stream        bool           `json:"stream"`
 	StreamOptions *streamOptions `json:"stream_options,omitempty"`
 	MaxTokens     int            `json:"max_tokens,omitempty"`
+	// reasoning_effort: low|medium|high on reasoning-capable models; omitted
+	// when empty so strict/older endpoints see an unchanged payload
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type chatResponseError struct {
@@ -157,6 +164,14 @@ func guidanceErr(format string, args ...any) error {
 // ---- Stream ----
 
 func (o *OpenAI) Stream(ctx context.Context, msgs []Message, tools []ToolDef) (<-chan Event, error) {
+	return o.StreamWithEffort(ctx, msgs, tools, "")
+}
+
+// StreamWithEffort is Stream with a per-call reasoning effort override
+// (low|medium|high; empty = the configured/default effort). EffortProvider
+// lets the engine apply the GUI's thinking dropdown per turn without
+// mutating the shared provider.
+func (o *OpenAI) StreamWithEffort(ctx context.Context, msgs []Message, tools []ToolDef, effort string) (<-chan Event, error) {
 	reqBody := chatRequest{
 		Model:         o.cfg.Model,
 		Messages:      toWire(msgs),
@@ -164,6 +179,10 @@ func (o *OpenAI) Stream(ctx context.Context, msgs []Message, tools []ToolDef) (<
 		StreamOptions: &streamOptions{IncludeUsage: true},
 		MaxTokens:     o.cfg.MaxTokens,
 	}
+	effort = normalizeEffort(effort, o.cfg.ReasoningEffort)
+	if effort == "low" || effort == "medium" || effort == "high" {
+		reqBody.ReasoningEffort = effort
+	} // "off" = omit for openai-dialect (the field cannot disable reasoning)
 	for _, t := range tools {
 		reqBody.Tools = append(reqBody.Tools, wireToolDef{Type: "function", Function: t})
 	}
@@ -180,6 +199,19 @@ func (o *OpenAI) Stream(ctx context.Context, msgs []Message, tools []ToolDef) (<
 	events := make(chan Event, 64)
 	go o.parse(ctx, resp, events)
 	return events, nil
+}
+
+// normalizeEffort resolves the per-call effort against the configured one
+// ("default"/unknown → configured → omitted).
+func normalizeEffort(effort, configured string) string {
+	switch strings.TrimSpace(strings.ToLower(effort)) {
+	case "low", "medium", "high":
+		return strings.ToLower(effort)
+	case "off":
+		return "off" // callers decide what off means (openai: omit)
+	default:
+		return strings.TrimSpace(strings.ToLower(configured))
+	}
 }
 
 func (o *OpenAI) endpoint() string {

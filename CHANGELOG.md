@@ -4,6 +4,18 @@ All notable changes to omni-harness. Dates are 2026.
 
 ## Unreleased (1.1 line)
 
+### Added
+- **Composer toolbar (inspired by your video): model dropdown, thinking
+  dropdown, spawn agent** — the model quick-switcher moved from the topbar
+  into the composer row (like modern chat UIs); a **thinking dropdown**
+  (default / low / medium / high) applies reasoning effort **per turn** —
+  openai-dialect endpoints get `reasoning_effort`, Ollama maps it onto
+  `think` (off actually disables thinking there), adapters without support
+  proceed with the default; and a **🤖 spawn agent** button runs the
+  composer text in a detached sub-agent session (same slot cap, spend cap,
+  and session-routed notifications as board workers). Thinking choice
+  persists per browser.
+
 ### Changed
 - **GUI chat readability 2 (field feedback)** — tool plumbing no longer
   renders as chat rows: each burst of tool calls collapses into **one

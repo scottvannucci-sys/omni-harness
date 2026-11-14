@@ -55,6 +55,9 @@ type TurnSubmitParams struct {
 	SessionID      string `json:"sessionId"`
 	Text           string `json:"text"`
 	IdempotencyKey string `json:"idempotencyKey"`
+	// Reasoning: the thinking dropdown ("" = default, low|medium|high|off);
+	// applied per turn via provider EffortProvider when supported
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 type TurnSubmitResult struct {
@@ -550,6 +553,22 @@ func (s *Server) dispatch(req *Request) {
 			return
 		}
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent.start not supported by this handler"})
+	case "agent.spawn":
+		var p struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "text required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			AgentSpawn(string) (AgentStartResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.AgentSpawn(p.Text)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent.spawn not supported by this handler"})
 	default:
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method: " + req.Method})
 	}

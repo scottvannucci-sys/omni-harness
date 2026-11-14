@@ -44,6 +44,9 @@ type ollamaChatRequest struct {
 	Tools     []wireToolDef `json:"tools,omitempty"`
 	Stream    bool          `json:"stream"`
 	KeepAlive string        `json:"keep_alive,omitempty"`
+	// Think toggles a thinking model's reasoning phase (off = nil, meaning
+	// the model/runtime default; the GUI's thinking dropdown maps onto it)
+	Think *bool `json:"think,omitempty"`
 }
 
 type ollamaChatLine struct {
@@ -72,12 +75,26 @@ type ollamaError struct {
 // message.content; tool calls arrive as complete objects (no argument
 // fragmentation on current versions — code stays fragment-tolerant anyway).
 func (o *Ollama) Stream(ctx stdctx.Context, msgs []Message, tools []ToolDef) (<-chan Event, error) {
+	return o.StreamWithEffort(ctx, msgs, tools, "")
+}
+
+// StreamWithEffort maps the thinking dropdown onto Ollama's `think` flag:
+// low/medium/high → think:true, off → think:false, default → omit.
+func (o *Ollama) StreamWithEffort(ctx stdctx.Context, msgs []Message, tools []ToolDef, effort string) (<-chan Event, error) {
 	reqBody := ollamaChatRequest{
 		Model:     o.cfg.Model,
 		Messages:  toWire(msgs),
 		Tools:     toOllamaTools(tools),
 		Stream:    true,
 		KeepAlive: o.cfg.KeepAlive,
+	}
+	switch normalizeEffort(effort, "") {
+	case "low", "medium", "high":
+		think := true
+		reqBody.Think = &think
+	case "off":
+		think := false
+		reqBody.Think = &think
 	}
 	payload, err := json.Marshal(reqBody)
 	if err != nil {

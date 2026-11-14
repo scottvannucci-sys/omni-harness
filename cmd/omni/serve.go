@@ -455,9 +455,11 @@ func (h *serveHandler) SubmitTurn(p ipc.TurnSubmitParams) *ipc.RPCError {
 	h.mu.Unlock()
 
 	// turns on different sessions run concurrently; each carries its own
-	// listener tagged with the session id
+	// listener tagged with the session id; the thinking dropdown applies
+	// per turn via the provider's EffortProvider when supported
 	beforeIn, beforeOut := sess.TotalIn, sess.TotalOut
-	runErr := ws.engine.RunWithListener(serveListener{h: h, sid: p.SessionID}, ctx, sess, text)
+	opts := engine.TurnOpts{ReasoningEffort: p.Reasoning}
+	runErr := ws.engine.RunTurn(opts, serveListener{h: h, sid: p.SessionID}, ctx, sess, text)
 	ws.spend.Add((sess.TotalIn - beforeIn) + (sess.TotalOut - beforeOut))
 
 	h.mu.Lock()
@@ -991,6 +993,77 @@ func (h *serveHandler) maybeDispatch() {
 		}
 		ws.engine.Events().Dispatch(c.ID, true, "auto-pickup")
 	}
+}
+
+// AgentSpawn spins up a sub-agent from the GUI: a detached session running
+// the given task, no board card involved. Same slot cap, spend cap, and
+// session-routed notifications as board workers (v1.1).
+func (h *serveHandler) AgentSpawn(text string) (ipc.AgentStartResult, *ipc.RPCError) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "task text is required — type what the agent should do, then press spawn"}
+	}
+	ws := h.activeWS()
+	if ws.spend.OverCap(h.cfg.dailyTokenCap) {
+		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf(
+			"daily token cap reached (%d of %d today) — agent spawn paused until midnight",
+			ws.spend.Today(), h.cfg.dailyTokenCap)}
+	}
+	h.mu.Lock()
+	if h.workers >= h.cfg.maxWorkers {
+		n := h.cfg.maxWorkers
+		h.mu.Unlock()
+		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf("worker cap reached (%d) — wait for an agent to finish or raise agents.max_workers", n)}
+	}
+	h.workers++ // reserve; released on every path below
+	h.mu.Unlock()
+	releaseSlot := func() {
+		h.mu.Lock()
+		h.workers--
+		h.mu.Unlock()
+	}
+
+	s, err := session.Create(ws.sessionsDir)
+	if err != nil {
+		releaseSlot()
+		return ipc.AgentStartResult{}, rpcInternal(err)
+	}
+	h.mu.Lock()
+	ctx, cancel := stdctx.WithCancel(stdctx.Background())
+	ws.open[s.ID] = &serveSession{sess: s, activeCancel: cancel, activeRunning: true, turnStart: time.Now()}
+	h.sid2ws[s.ID] = ws.name
+	h.mu.Unlock()
+
+	ws.engine.Events().Worker("-", s.ID, "agent", "spawned")
+	go func() {
+		runErr := ws.engine.RunTurn(engine.TurnOpts{}, serveListener{h: h, sid: s.ID}, ctx, s, text)
+		ws.spend.Add(s.TotalIn + s.TotalOut)
+		h.mu.Lock()
+		if st := ws.open[s.ID]; st != nil {
+			st.activeRunning = false
+			st.activeCancel = nil
+		}
+		h.workers--
+		h.mu.Unlock()
+		outcome := ipc.TurnOutcome{SessionID: s.ID}
+		switch {
+		case runErr == nil:
+			outcome.Reason = "done"
+		case errors.Is(runErr, engine.ErrInterrupted):
+			outcome.Reason = "interrupted"
+		case errors.Is(runErr, engine.ErrMaxSteps):
+			outcome.Reason = "max_steps"
+		case errors.Is(runErr, engine.ErrTurnBudget):
+			outcome.Reason = "budget"
+		default:
+			outcome.Reason = "error"
+			outcome.Error = runErr.Error()
+		}
+		ws.engine.Events().Worker("-", s.ID, "agent", "ended:"+outcome.Reason)
+		h.emitTurn(s.ID, ipc.NotifyTurnComplete, outcome)
+		h.maybeDispatch()
+	}()
+	return ipc.AgentStartResult{SessionID: s.ID}, nil
 }
 
 func (h *serveHandler) Snapshot(id string) (ipc.Snapshot, *ipc.RPCError) {

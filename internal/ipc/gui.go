@@ -153,6 +153,14 @@ const indexHTML = `<!doctype html>
   /* ── composer ── */
   #f { display:flex; gap:8px; align-items:flex-end; max-width:820px; margin:0 auto;
     width:calc(100% - 52px); padding-bottom:4px; }
+  #frow { display:flex; gap:8px; align-items:center; max-width:820px; margin:0 auto;
+    width:calc(100% - 52px); padding-bottom:12px; }
+  #frow select { background:var(--panel); border:1px solid var(--line); border-radius:8px;
+    color:var(--text); font:12px ui-monospace,Consolas,monospace; padding:3px 6px; cursor:pointer; }
+  #frow select:focus { border-color:var(--accent); }
+  #spawnBtn { background:none; border:1px solid var(--line); border-radius:8px; color:var(--dim);
+    font:inherit; font-size:12px; padding:3px 10px; cursor:pointer; transition:color .12s, border-color .12s; }
+  #spawnBtn:hover { color:var(--accent); border-color:var(--accent); }
   #in { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:14px;
     color:var(--text); font:inherit; font-size:14px; padding:11px 14px; outline:none;
     resize:none; min-height:44px; max-height:200px; line-height:1.45;
@@ -272,7 +280,6 @@ const indexHTML = `<!doctype html>
       <span class="tchip" id="spendChip" title="tokens used today in this workspace"></span>
       <button id="viewBoard" class="viewbtn" title="kanban board">board</button>
       <button id="viewChat" class="viewbtn active" title="chat">chat</button>
-      <select id="modelSel" title="switch model (saved presets)"></select>
       <span class="meterwrap"><span id="meter"></span></span>
       <span id="tokrate"></span>
     </div>
@@ -288,6 +295,17 @@ const indexHTML = `<!doctype html>
       <textarea id="in" rows="1" placeholder="Type a task… (Enter to send, Shift+Enter for a new line)"></textarea>
       <button id="send">send</button>
     </form>
+    <div id="frow">
+      <select id="modelSel" title="switch model (saved presets)"></select>
+      <select id="thinkSel" title="thinking effort for the next turns">
+        <option value="">thinking: default</option>
+        <option value="low">thinking: low</option>
+        <option value="medium">thinking: medium</option>
+        <option value="high">thinking: high</option>
+      </select>
+      <span class="spacer"></span>
+      <button id="spawnBtn" title="spin up a sub-agent: runs the composer text detached, in its own session">🤖 spawn agent</button>
+    </div>
     <div class="hint"><kbd>enter</kbd> send · <kbd>shift+enter</kbd> newline · <kbd>↑</kbd> history when empty · approvals appear above the composer</div>
   </main>
 </div>
@@ -317,7 +335,8 @@ const hdr = document.getElementById('hdr'), modelChip = document.getElementById(
       meter = document.getElementById('meter'), tokrate = document.getElementById('tokrate'),
       banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
       form = document.getElementById('f'), input = document.getElementById('in'),
-      modelSel = document.getElementById('modelSel'),
+      modelSel = document.getElementById('modelSel'), thinkSel = document.getElementById('thinkSel'),
+      spawnBtn = document.getElementById('spawnBtn'),
       stateChip = document.getElementById('stateChip'),
       openList = document.getElementById('openList'), recentList = document.getElementById('recentList'),
       projList = document.getElementById('projList'),
@@ -745,9 +764,26 @@ form.onsubmit = async ev => {
   row('    you', text, '', activeSid);
   stateChip.classList.add('on'); // running indicator until turn.complete
   try {
-    await rpc('turn.submit', {sessionId: activeSid, text, idempotencyKey: 'gui-' + Date.now() + '-' + Math.random().toString(36).slice(2)});
+    await rpc('turn.submit', {sessionId: activeSid, text, reasoning: thinkSel.value, idempotencyKey: 'gui-' + Date.now() + '-' + Math.random().toString(36).slice(2)});
   } catch (e) { row('▸', e.message, 'err'); }
 };
+
+// spin up a sub-agent from the composer text (no board card needed)
+spawnBtn.onclick = async () => {
+  const text = input.value.trim();
+  if (!text) { row('▸', 'type the agent\\'s task in the composer first, then press spawn', 'warn'); return; }
+  input.value = ''; autoGrow();
+  row('▸', 'spawning sub-agent…', 'dim');
+  try {
+    const res = await rpc('agent.spawn', {text});
+    row('▸', 'sub-agent running in session ' + res.sessionId.slice(0, 8) + ' — it appears in the sidebar as it works', 'dim');
+    renderRecent();
+  } catch (e) { row('▸', 'spawn failed: ' + e.message, 'err'); }
+};
+
+// thinking effort persists per browser
+thinkSel.value = localStorage.getItem('omni_thinking') || '';
+thinkSel.onchange = () => localStorage.setItem('omni_thinking', thinkSel.value);
 function autoGrow() {
   input.style.height = 'auto';
   input.style.height = Math.min(200, input.scrollHeight) + 'px';

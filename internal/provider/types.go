@@ -101,6 +101,15 @@ type Provider interface {
 	Name() string
 }
 
+// EffortProvider is optionally implemented by adapters that can tune a
+// reasoning model's thinking per call (the GUI's thinking dropdown).
+// Effort: "low"|"medium"|"high" (more thinking), "off" (disable where the
+// protocol allows), "" (provider default). The engine type-asserts this per
+// turn without mutating the shared provider.
+type EffortProvider interface {
+	StreamWithEffort(ctx context.Context, msgs []Message, tools []ToolDef, effort string) (<-chan Event, error)
+}
+
 // MapFromCanonical converts canonical messages to adapter wire messages and
 // strips Meta (store-shaped fields never reach the wire). Wire types are
 // adapter-local; this helper is the shared pre-send gate.
