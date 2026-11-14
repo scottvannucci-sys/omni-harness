@@ -156,7 +156,7 @@ func (h *serveHandler) ensureWorkspace(name string) (*wsState, error) {
 		h.maybeDispatch()
 	})
 	eng.Tools.Env().SetAgentSpawner(func(task string) (string, error) {
-		sid, rpcErr := h.spawnDetached(task, "model-spawned")
+		sid, rpcErr := h.spawnDetached(task, "model-spawned", "")
 		if rpcErr != nil {
 			return "", fmt.Errorf("%s", rpcErr.Message)
 		}
@@ -1009,18 +1009,43 @@ func (h *serveHandler) AgentSpawn(text string) (ipc.AgentStartResult, *ipc.RPCEr
 	if text == "" {
 		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "task text is required — type what the agent should do, then press spawn"}
 	}
-	sid, rpcErr := h.spawnDetached(text, "agent")
+	sid, rpcErr := h.spawnDetached(text, "agent", "")
 	if rpcErr != nil {
 		return ipc.AgentStartResult{}, rpcErr
 	}
 	return ipc.AgentStartResult{SessionID: sid}, nil
 }
 
-// spawnDetached is the shared spawn path for GUI spawns and the model's
-// spawn_agent tool: slot cap → spend cap → session → detached turn.
-// label names the spawner in the event log ("agent" / "worker-…").
-func (h *serveHandler) spawnDetached(text, label string) (string, *ipc.RPCError) {
+// spawnDetached is the shared spawn path for GUI spawns, the model's
+// spawn_agent tool, and agent presets: slot cap → spend cap → session →
+// detached turn. label names the spawner in the event log. preset names a
+// configured agent preset ("") — its model profile and thinking effort are
+// applied per turn without touching the workspace default.
+func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.RPCError) {
 	ws := h.activeWS()
+	opts := engine.TurnOpts{}
+	if preset != "" {
+		h.mu.Lock()
+		p, ok := h.cfg.agentPresets[preset]
+		h.mu.Unlock()
+		if !ok {
+			return "", &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "unknown agent preset " + preset}
+		}
+		opts.ReasoningEffort = p.Effort
+		if p.Model != "" {
+			h.mu.Lock()
+			m, known := h.cfg.modelProfiles[p.Model]
+			nc := h.cfg
+			h.mu.Unlock()
+			if !known {
+				return "", &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "preset " + preset + " references model profile " + p.Model + ", which is no longer configured"}
+			}
+			// run the agent on the preset's provider (worker-directive style:
+			// per-turn provider, workspace default untouched)
+			nc.Backend, nc.BaseURL, nc.Model, nc.APIKey = m.Backend, m.BaseURL, m.Model, m.APIKey
+			opts.Provider = newProvider(nc)
+		}
+	}
 	if ws.spend.OverCap(h.cfg.dailyTokenCap) {
 		return "", &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf(
 			"daily token cap reached (%d of %d today) — agent spawn paused until midnight",
@@ -1053,7 +1078,7 @@ func (h *serveHandler) spawnDetached(text, label string) (string, *ipc.RPCError)
 
 	ws.engine.Events().Worker("-", s.ID, label, "spawned")
 	go func() {
-		runErr := ws.engine.RunTurn(engine.TurnOpts{}, serveListener{h: h, sid: s.ID}, ctx, s, text)
+		runErr := ws.engine.RunTurn(opts, serveListener{h: h, sid: s.ID}, ctx, s, text)
 		ws.spend.Add(s.TotalIn + s.TotalOut)
 		h.mu.Lock()
 		if st := ws.open[s.ID]; st != nil {
@@ -1300,7 +1325,7 @@ func serveCmd(args []string) error {
 	// the MODEL can spawn detached sub-agents (spawn_agent tool): same
 	// caps and session-routed notifications as GUI spawns
 	h.activeWS().engine.Tools.Env().SetAgentSpawner(func(task string) (string, error) {
-		sid, rpcErr := h.spawnDetached(task, "model-spawned")
+		sid, rpcErr := h.spawnDetached(task, "model-spawned", "")
 		if rpcErr != nil {
 			return "", fmt.Errorf("%s", rpcErr.Message)
 		}

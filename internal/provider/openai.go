@@ -204,11 +204,10 @@ func (o *OpenAI) StreamWithEffort(ctx context.Context, msgs []Message, tools []T
 // normalizeEffort resolves the per-call effort against the configured one
 // ("default"/unknown → configured → omitted).
 func normalizeEffort(effort, configured string) string {
-	switch strings.TrimSpace(strings.ToLower(effort)) {
-	case "low", "medium", "high":
-		return strings.ToLower(effort)
-	case "off":
-		return "off" // callers decide what off means (openai: omit)
+	norm := strings.TrimSpace(strings.ToLower(effort))
+	switch norm {
+	case "low", "medium", "high", "off":
+		return norm
 	default:
 		return strings.TrimSpace(strings.ToLower(configured))
 	}

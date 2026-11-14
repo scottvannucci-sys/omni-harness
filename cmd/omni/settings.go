@@ -35,6 +35,15 @@ func fileConfigFromCfg(c cfg) fileConfig {
 	sub := c.subagents
 	fc.Engine.Subagents = &sub
 	fc.UI.ShowReasoning = c.showReasoning
+	// the agents section MUST round-trip too — omitting it silently reset
+	// worker caps/spend caps on every settings write (found by tests)
+	fc.Agents.MaxWorkers = c.maxWorkers
+	fc.Agents.AutoPickup = c.autoPickup
+	fc.Agents.WorkerMaxTurnTokens = c.workerMaxTurnTokens
+	fc.Agents.WorkerMaxSteps = c.workerMaxSteps
+	fc.Agents.DailyTokenCap = c.dailyTokenCap
+	fc.Agents.ClaimTimeoutMinutes = c.claimTimeoutMinutes
+	fc.Agents.PricePerMTok = c.pricePerMTok
 	fc.Safety.CommandDenyPatterns = c.denyPatterns
 	fc.Safety.CommandAllowPatterns = c.allowPatterns
 	fc.Safety.ReviewEdits = c.reviewEdits
@@ -62,6 +71,20 @@ func fileConfigFromCfg(c cfg) fileConfig {
 				APIKey       string  `json:"api_key,omitempty"`
 				PricePerMTok float64 `json:"price_per_mtok,omitempty"`
 			}{m.Backend, m.BaseURL, m.Model, m.APIKey, m.PricePerMTok}
+		}
+	}
+	if len(c.agentPresets) > 0 {
+		fc.Agents.Presets = map[string]struct {
+			Task   string `json:"task"`
+			Model  string `json:"model,omitempty"`
+			Effort string `json:"effort,omitempty"`
+		}{}
+		for name, p := range c.agentPresets {
+			fc.Agents.Presets[name] = struct {
+				Task   string `json:"task"`
+				Model  string `json:"model,omitempty"`
+				Effort string `json:"effort,omitempty"`
+			}{p.Task, p.Model, p.Effort}
 		}
 	}
 	if len(c.mcpServers) > 0 {
@@ -138,6 +161,7 @@ func (h *serveHandler) SettingsGet() (ipc.SettingsSnapshot, *ipc.RPCError) {
 	snap.Projects = payload.Projects
 	snap.Profiles = h.modelProfilesSnapshot()
 	snap.Spend = h.spendInfo()
+	snap.Agents = h.agentConfigSnapshot()
 	for name, sc := range c.mcpServers {
 		count := 0
 		for _, t := range payload.Tools {
@@ -248,6 +272,105 @@ func (h *serveHandler) spendInfo() ipc.SpendInfo {
 		info.CostUSD = float64(info.Tokens) / 1e6 * price
 	}
 	return info
+}
+
+// agentConfigSnapshot renders the live agent pool + presets.
+func (h *serveHandler) agentConfigSnapshot() ipc.AgentConfigSnapshot {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := ipc.AgentConfigSnapshot{
+		MaxWorkers:          h.cfg.maxWorkers,
+		AutoPickup:          h.cfg.autoPickup,
+		WorkerMaxTurnTokens: h.cfg.workerMaxTurnTokens,
+		WorkerMaxSteps:      h.cfg.workerMaxSteps,
+		DailyTokenCap:       h.cfg.dailyTokenCap,
+		ClaimTimeoutMinutes: h.cfg.claimTimeoutMinutes,
+		Presets:             []ipc.UIAgentPreset{},
+	}
+	for name, p := range h.cfg.agentPresets {
+		out.Presets = append(out.Presets, ipc.UIAgentPreset{Name: name, Task: p.Task, Model: p.Model, Effort: p.Effort})
+	}
+	return out
+}
+
+// SetAgentConfig persists the agent-pool knobs. All are applied live:
+// the enforcement points read h.cfg at call time, so the next spawn,
+// dispatch, or reaper pass uses the new values. maxWorkers cannot drop
+// below currently-running workers (the cap simply stops new spawns until
+// slots free up naturally).
+func (h *serveHandler) SetAgentConfig(p ipc.AgentConfigSnapshot) (ipc.SettingsSetResult, *ipc.RPCError) {
+	if p.MaxWorkers < 0 || p.WorkerMaxTurnTokens < 0 || p.WorkerMaxSteps < 0 || p.DailyTokenCap < 0 || p.ClaimTimeoutMinutes < 0 {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "negative values are not allowed (0 is meaningful: unlimited cap / reaper off / engine defaults)"}
+	}
+	h.mu.Lock()
+	h.cfg.maxWorkers = p.MaxWorkers
+	h.cfg.autoPickup = p.AutoPickup
+	h.cfg.workerMaxTurnTokens = p.WorkerMaxTurnTokens
+	h.cfg.workerMaxSteps = p.WorkerMaxSteps
+	h.cfg.dailyTokenCap = p.DailyTokenCap
+	h.cfg.claimTimeoutMinutes = p.ClaimTimeoutMinutes
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("applied for this session, but persisting failed: %v", saveErr))
+	}
+	return ipc.SettingsSetResult{OK: true, Note: "applied live — new spawns and dispatch use these immediately"}, nil
+}
+
+// AddAgentPreset saves a named spawn template (task + optional model
+// profile + effort), persisted.
+func (h *serveHandler) AddAgentPreset(name, task, model, effort string) (ipc.SettingsSetResult, *ipc.RPCError) {
+	name = strings.TrimSpace(name)
+	task = strings.TrimSpace(task)
+	if name == "" || task == "" {
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "preset name and task are required"}
+	}
+	if model != "" {
+		h.mu.Lock()
+		_, known := h.cfg.modelProfiles[model]
+		h.mu.Unlock()
+		if !known {
+			return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "model profile " + model + " is not configured — add it under the Model tab first"}
+		}
+	}
+	if effort != "" {
+		switch effort {
+		case "low", "medium", "high", "off":
+		default:
+			return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "effort must be low, medium, high, or off"}
+		}
+	}
+	h.mu.Lock()
+	if _, exists := h.cfg.agentPresets[name]; exists {
+		h.mu.Unlock()
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "preset " + name + " already exists"}
+	}
+	if h.cfg.agentPresets == nil {
+		h.cfg.agentPresets = map[string]agentPreset{}
+	}
+	h.cfg.agentPresets[name] = agentPreset{Task: task, Model: model, Effort: effort}
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("saved for this session, but persisting failed: %v", saveErr))
+	}
+	return ipc.SettingsSetResult{OK: true, Note: "pick it from the preset dropdown by the spawn button"}, nil
+}
+
+// RemoveAgentPreset deletes a spawn template.
+func (h *serveHandler) RemoveAgentPreset(name string) (ipc.SettingsSetResult, *ipc.RPCError) {
+	h.mu.Lock()
+	if _, exists := h.cfg.agentPresets[name]; !exists {
+		h.mu.Unlock()
+		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "unknown preset " + name}
+	}
+	delete(h.cfg.agentPresets, name)
+	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
+	h.mu.Unlock()
+	if saveErr != nil {
+		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("removed for this session, but persisting failed: %v", saveErr))
+	}
+	return ipc.SettingsSetResult{OK: true}, nil
 }
 
 // modelProfilesSnapshot renders the saved model presets with Active

@@ -442,6 +442,55 @@ func (s *Server) dispatch(req *Request) {
 			return
 		}
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.setAgentConfig":
+		var p AgentConfigSnapshot
+		if json.Unmarshal(req.Params, &p) != nil {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "agent config required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			SetAgentConfig(AgentConfigSnapshot) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.SetAgentConfig(p)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.addAgentPreset":
+		var p struct {
+			Name   string `json:"name"`
+			Task   string `json:"task"`
+			Model  string `json:"model"`
+			Effort string `json:"effort"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name and task required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			AddAgentPreset(string, string, string, string) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.AddAgentPreset(p.Name, p.Task, p.Model, p.Effort)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
+	case "settings.removeAgentPreset":
+		var p struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.Name == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			RemoveAgentPreset(string) (SettingsSetResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.RemoveAgentPreset(p.Name)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "settings not supported by this handler"})
 	case "settings.addModelProfile":
 		var p struct {
 			Name    string `json:"name"`
@@ -620,6 +669,7 @@ type SettingsSnapshot struct {
 	ReviewEdits   bool                `json:"reviewEdits"`
 	MaxTurnTokens int                 `json:"maxTurnTokens"`
 	Spend         SpendInfo           `json:"spend"`
+	Agents        AgentConfigSnapshot `json:"agents"`
 }
 
 // UIModelProfile is one saved model preset in the picker.
@@ -662,6 +712,25 @@ type SpendInfo struct {
 	Cap       int     `json:"cap,omitempty"`
 	PriceMTok float64 `json:"pricePerMTok,omitempty"` // resolved from the active profile or agents default
 	CostUSD   float64 `json:"costUsd,omitempty"`
+}
+
+// UIAgentPreset is one saved spawn template in the settings modal.
+type UIAgentPreset struct {
+	Name   string `json:"name"`
+	Task   string `json:"task"`
+	Model  string `json:"model,omitempty"`  // model profile name ("" = default)
+	Effort string `json:"effort,omitempty"` // "" = default
+}
+
+// AgentConfigSnapshot is the live agent-pool configuration.
+type AgentConfigSnapshot struct {
+	MaxWorkers          int             `json:"maxWorkers"`
+	AutoPickup          bool            `json:"autoPickup"`
+	WorkerMaxTurnTokens int             `json:"workerMaxTurnTokens"`
+	WorkerMaxSteps      int             `json:"workerMaxSteps"`
+	DailyTokenCap       int             `json:"dailyTokenCap"`
+	ClaimTimeoutMinutes int             `json:"claimTimeoutMinutes"`
+	Presets             []UIAgentPreset `json:"presets"`
 }
 
 // Emit serializes and writes one notification on this connection. Errors

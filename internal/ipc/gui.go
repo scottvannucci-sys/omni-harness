@@ -303,6 +303,9 @@ const indexHTML = `<!doctype html>
         <option value="medium">thinking: medium</option>
         <option value="high">thinking: high</option>
       </select>
+      <select id="presetSel" title="agent presets — pick one to fill the composer, then spawn">
+        <option value="">preset: none</option>
+      </select>
       <span class="spacer"></span>
       <button id="spawnBtn" title="spin up a sub-agent: runs the composer text detached, in its own session">🤖 spawn agent</button>
     </div>
@@ -313,12 +316,14 @@ const indexHTML = `<!doctype html>
   <div class="mhead"><b>Settings</b><button onclick="closeSettings()">✕</button></div>
   <div class="mtabs">
     <button class="mtab active" data-t="general">Model</button>
+    <button class="mtab" data-t="agents">Agents</button>
     <button class="mtab" data-t="tools">Tools</button>
     <button class="mtab" data-t="projects">Projects</button>
     <button class="mtab" data-t="mcp">MCP</button>
     <button class="mtab" data-t="safety">Safety</button>
   </div>
   <div class="mpane active" data-p="general" id="paneGeneral"></div>
+  <div class="mpane" data-p="agents" id="paneAgents"></div>
   <div class="mpane" data-p="tools" id="paneTools"></div>
   <div class="mpane" data-p="projects" id="paneProjects"></div>
   <div class="mpane" data-p="mcp" id="paneMCP"></div>
@@ -336,6 +341,7 @@ const hdr = document.getElementById('hdr'), modelChip = document.getElementById(
       banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
       form = document.getElementById('f'), input = document.getElementById('in'),
       modelSel = document.getElementById('modelSel'), thinkSel = document.getElementById('thinkSel'),
+      presetSel = document.getElementById('presetSel'),
       spawnBtn = document.getElementById('spawnBtn'),
       stateChip = document.getElementById('stateChip'),
       openList = document.getElementById('openList'), recentList = document.getElementById('recentList'),
@@ -699,6 +705,7 @@ async function boot() {
     renderSidebar();
     renderRecent();
     refreshModelSel();
+    refreshPresets();
     refreshSpend();
     const sessions = (await rpc('session.list', {})).sessions || [];
     if (sessions.length) await switchSession(sessions[0].id);
@@ -784,6 +791,30 @@ spawnBtn.onclick = async () => {
 // thinking effort persists per browser
 thinkSel.value = localStorage.getItem('omni_thinking') || '';
 thinkSel.onchange = () => localStorage.setItem('omni_thinking', thinkSel.value);
+
+// agent presets: pick one → the composer fills with the task template and
+// the preset is remembered for the next spawn (its model/effort ride along)
+async function refreshPresets() {
+  try {
+    const s = await rpc('settings.get', {});
+    presetSel.innerHTML = '';
+    const none = el('option', null, 'preset: none'); none.value = ''; presetSel.appendChild(none);
+    for (const p of (s.agents.presets || [])) {
+      const o = el('option', null, p.name); o.value = p.name; presetSel.appendChild(o);
+    }
+  } catch {}
+}
+presetSel.onchange = async () => {
+  const name = presetSel.value;
+  if (!name) return;
+  const s = await rpc('settings.get', {});
+  const p = (s.agents.presets || []).find(x => x.name === name);
+  if (!p) return;
+  input.value = p.task;
+  autoGrow();
+  if (p.effort) { thinkSel.value = p.effort; localStorage.setItem('omni_thinking', p.effort); }
+  row('▸', 'preset ' + name + ' loaded into the composer' + (p.model ? ' (runs on model profile ' + p.model + ')' : ''), 'dim');
+};
 function autoGrow() {
   input.style.height = 'auto';
   input.style.height = Math.min(200, input.scrollHeight) + 'px';
@@ -939,7 +970,101 @@ function el(tag, cls, text) {
 }
 
 function renderSettings() {
-  renderGeneral(); renderTools(); renderProjects(); renderMCP(); renderSafety();
+  renderGeneral(); renderAgents(); renderTools(); renderProjects(); renderMCP(); renderSafety();
+}
+
+function renderAgents() {
+  const p = document.getElementById('paneAgents'); p.innerHTML = '';
+  const A = S.agents;
+  p.appendChild(el('div', 'mdh', 'Worker pool'));
+  // numeric knobs: applied live via settings.setAgentConfig
+  const numRow = (label, key, hint) => {
+    const r = el('div', 'mrow');
+    r.appendChild(el('span', null, label));
+    const inp = el('input', 'minput'); inp.style.width = '110px'; inp.value = A[key];
+    inp.onchange = () => applyAgents(key, parseInt(inp.value, 10) || 0);
+    r.appendChild(inp);
+    r.appendChild(el('span', 'sub', hint));
+    p.appendChild(r);
+  };
+  numRow('max workers', 'maxWorkers', 'concurrent agents (0 = no new spawns)');
+  numRow('daily token cap', 'dailyTokenCap', '0 = unlimited; dispatch pauses at the cap until midnight');
+  numRow('worker turn budget', 'workerMaxTurnTokens', 'per-worker output tokens (0 = engine default)');
+  numRow('worker step cap', 'workerMaxSteps', 'per-worker tool steps (0 = engine default)');
+  numRow('stale claim reaper (min)', 'claimTimeoutMinutes', '0 = off; released cards return to todo');
+  const auto = el('div', 'mrow');
+  auto.appendChild(el('span', 'grow', 'auto-pickup — workers claim new todo cards automatically'));
+  const t = el('input', 'toggle'); t.type = 'checkbox'; t.checked = A.autoPickup;
+  t.onchange = () => applyAgents('autoPickup', t.checked);
+  auto.appendChild(t); p.appendChild(auto);
+
+  p.appendChild(el('div', 'mdh', 'Agent presets'));
+  p.appendChild(el('div', 'mnote', 'a preset is a saved spawn template: task text plus an optional model profile and thinking effort. Presets appear in the dropdown beside the spawn button.'));
+  for (const pr of (A.presets || [])) {
+    const r = el('div', 'mrow');
+    const nm = el('span', 'grow wrap'); nm.textContent = pr.name;
+    const sub = el('div', 'desc'); sub.textContent = pr.task.slice(0, 140) + (pr.task.length > 140 ? '…' : '');
+    nm.appendChild(document.createElement('br')); nm.appendChild(sub);
+    const meta = [pr.model ? 'model: ' + pr.model : '', pr.effort ? 'effort: ' + pr.effort : ''].filter(Boolean).join(' · ');
+    if (meta) { const me = el('span', 'sub'); me.textContent = meta; r.appendChild(me); }
+    const use = el('button', 'mbtn', 'use');
+    use.onclick = async () => {
+      await refreshPresets();
+      const found = (S.agents.presets || []).find(x => x.name === pr.name);
+      input.value = found ? found.task : pr.task; autoGrow();
+      if (pr.effort) { thinkSel.value = pr.effort; localStorage.setItem('omni_thinking', pr.effort); }
+      closeSettings();
+      row('▸', 'preset ' + pr.name + ' loaded into the composer — press 🤖 spawn agent to run it', 'dim');
+    };
+    r.appendChild(use);
+    const rm = el('button', 'mbtn danger', 'remove');
+    rm.onclick = async () => {
+      try { await rpc('settings.removeAgentPreset', {name: pr.name}); await openSettingsRefresh(); refreshPresets(); }
+      catch (e) { note('failed: ' + e.message); }
+    };
+    r.appendChild(rm);
+    p.appendChild(r);
+  }
+  // add form
+  const nr = el('div', 'mrow');
+  const pn = el('input', 'minput'); pn.placeholder = 'name'; pn.style.width = '110px';
+  const pm = el('select', 'minput'); pm.style.width = '150px';
+  const def = el('option', null, 'model: default'); def.value = ''; pm.appendChild(def);
+  for (const pr of (S.profiles || [])) { const o = el('option', null, 'model: ' + pr.name); o.value = pr.name; pm.appendChild(o); }
+  const pe = el('select', 'minput'); pe.style.width = '120px';
+  for (const [v, l] of [['', 'effort: default'], ['low', 'effort: low'], ['medium', 'effort: medium'], ['high', 'effort: high'], ['off', 'effort: off']]) {
+    const o = el('option', null, l); o.value = v; pe.appendChild(o);
+  }
+  const btn = el('button', 'mbtn primary', 'save preset');
+  btn.onclick = async () => {
+    const task = input.value.trim();
+    if (!task) { note('type the task template in the composer first — it becomes the preset'); return; }
+    note('saving…');
+    try {
+      const res = await rpc('settings.addAgentPreset', {name: pn.value, task, model: pm.value, effort: pe.value});
+      note(res.note || 'saved'); await openSettingsRefresh(); refreshPresets();
+    } catch (e) { note('failed: ' + e.message); }
+  };
+  nr.appendChild(pn); nr.appendChild(pm); nr.appendChild(pe); nr.appendChild(btn);
+  p.appendChild(nr);
+  p.appendChild(el('div', 'mnote', 'the task template is whatever is typed in the composer when you press save — write it there first'));
+}
+
+async function applyAgents(key, value) {
+  note('applying…');
+  try {
+    const cfg = {
+      maxWorkers: S.agents.maxWorkers, autoPickup: S.agents.autoPickup,
+      workerMaxTurnTokens: S.agents.workerMaxTurnTokens, workerMaxSteps: S.agents.workerMaxSteps,
+      dailyTokenCap: S.agents.dailyTokenCap, claimTimeoutMinutes: S.agents.claimTimeoutMinutes,
+      presets: S.agents.presets,
+    };
+    cfg[key] = value;
+    const res = await rpc('settings.setAgentConfig', cfg);
+    S.agents[key] = value;
+    note(res.note || 'applied');
+    row('▸', 'agent config applied: ' + key + ' = ' + value, 'dim');
+  } catch (e) { note('failed: ' + e.message); await openSettingsRefresh(); }
 }
 
 function renderGeneral() {

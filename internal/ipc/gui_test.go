@@ -77,12 +77,13 @@ func TestGUIShellMarkup(t *testing.T) {
 	for _, want := range []string{
 		`id="side"`, `id="openList"`, `id="recentList"`, `id="projList"`,
 		`id="modalWrap"`, `gearTop`, `id="sideScroll"`,
-		`paneGeneral`, `paneTools`, `paneMCP`, `paneSafety`,
+		`paneGeneral`, `paneAgents`, `paneTools`, `paneMCP`, `paneSafety`,
 		`settings.get`, `row.you`, `row.ai`, `omni v`,
 		`id="modelSel"`, `settings.useModelProfile`, `settings.addModelProfile`,
 		`toolSearch`, `mdcopy`, `mdlang`, `textarea id="in"`, `shift+enter`,
 		`spendChip`, `id="spendFoot"`, `reviewBadge`, `id="boardPane"`,
-		`function toast`, `bcard b-`,
+		`function toast`, `bcard b-`, `id="presetSel"`, `settings.setAgentConfig`,
+		`settings.addAgentPreset`, `renderAgents`,
 	} {
 		if !strings.Contains(indexHTML, want) {
 			t.Errorf("GUI shell missing %s", want)

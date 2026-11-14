@@ -40,6 +40,11 @@ type fileConfig struct {
 		DailyTokenCap       int     `json:"daily_token_cap"`        // aggregate tokens/day (0 = unlimited, v1.1)
 		ClaimTimeoutMinutes int     `json:"claim_timeout_minutes"`  // stale board claim auto-release (default 30 via defaults, 0 = off)
 		PricePerMTok        float64 `json:"price_per_mtok"`         // cost display for spend (v1.1)
+		Presets             map[string]struct {
+			Task   string `json:"task"`             // task template text
+			Model  string `json:"model,omitempty"`  // model profile name (optional)
+			Effort string `json:"effort,omitempty"` // low|medium|high|off (optional)
+		} `json:"presets"` // named agent presets (v1.1): one-click spawn templates
 	} `json:"agents"`
 	Safety struct {
 		CommandDenyPatterns  []string `json:"command_deny_patterns"`
@@ -100,6 +105,15 @@ type cfg struct {
 	mcpServers            map[string]mcpServerConfig
 	projects              map[string]string       // named workspaces (v1.1)
 	modelProfiles         map[string]modelProfile // named model presets (v1.1)
+	agentPresets          map[string]agentPreset  // named spawn templates (v1.1)
+}
+
+// agentPreset is one reusable spawn template: task text plus optional
+// model profile and thinking effort.
+type agentPreset struct {
+	Task   string
+	Model  string // model profile name ("" = workspace default)
+	Effort string // "" = default; low|medium|high|off
 }
 
 // modelProfile is one saved endpoint+model preset.
@@ -254,6 +268,15 @@ func loadConfig() cfg {
 				}
 				if fc.Agents.PricePerMTok > 0 {
 					c.pricePerMTok = fc.Agents.PricePerMTok
+				}
+				for name, p := range fc.Agents.Presets {
+					if strings.TrimSpace(p.Task) == "" {
+						continue
+					}
+					if c.agentPresets == nil {
+						c.agentPresets = map[string]agentPreset{}
+					}
+					c.agentPresets[name] = agentPreset{Task: p.Task, Model: p.Model, Effort: p.Effort}
 				}
 				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
 					c.sessionsDir = v
