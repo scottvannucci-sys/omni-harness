@@ -210,6 +210,9 @@ func (b *Board) findLocked(id string) *Card {
 func validColumn(c string) bool { return indexOf(Columns, c) < len(Columns) }
 
 // saveLocked writes atomically (temp + rename). Caller holds b.mu.
+// Concurrent renames onto the same target transiently fail on Windows
+// ("Access is denied" while another renamer holds the target) — retry
+// briefly; the mutex makes retries safe because memory state is unchanged.
 func (b *Board) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
 		return err
@@ -222,7 +225,16 @@ func (b *Board) saveLocked() error {
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, b.path)
+	for attempt := 0; ; attempt++ {
+		err = os.Rename(tmp, b.path)
+		if err == nil {
+			return nil
+		}
+		if attempt >= 20 { // ~1s of backoff, then report honestly
+			return fmt.Errorf("could not persist the board after retries: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func (b *Board) changed() {

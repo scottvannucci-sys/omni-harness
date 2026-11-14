@@ -25,7 +25,6 @@ func TestValidateConfigRejectsBadValues(t *testing.T) {
 		"zero steps":       func(c *cfg) { c.maxSteps = 0 },
 		"empty base url":   func(c *cfg) { c.BaseURL = "" },
 		"bad scheme":       func(c *cfg) { c.BaseURL = "ftp://x" },
-		"empty model":      func(c *cfg) { c.Model = "" },
 		"negative mem cap": func(c *cfg) { c.sandboxMemMB = -5 },
 		"negative workers": func(c *cfg) { c.maxWorkers = -1 },
 	}
@@ -35,6 +34,13 @@ func TestValidateConfigRejectsBadValues(t *testing.T) {
 		if err := validateConfig(&c); err == nil {
 			t.Errorf("%s must fail validation", name)
 		}
+	}
+	// an empty model is VALID in validateConfig: serve resolves it from the
+	// endpoint (the user's config relies on that contract; regression guard)
+	c := base
+	c.Model = ""
+	if err := validateConfig(&c); err != nil {
+		t.Fatalf("empty model must pass validation (auto-discovery contract): %v", err)
 	}
 	if err := validateConfig(&base); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
@@ -51,17 +57,18 @@ func TestWarnUnknownSections(t *testing.T) {
 }
 
 func TestConfigCheckCmd(t *testing.T) {
-	// no config file → defaults have no model → check must say so precisely
+	// unreachable endpoint + empty model → resolveModel must fail with its
+	// precise discovery guidance (NOT a generic empty-model complaint)
 	orig := configFilePathFn
-	configFilePathFn = func() (string, error) { return filepath.Join(t.TempDir(), "missing.json"), nil }
+	path := filepath.Join(t.TempDir(), "config.json")
+	configFilePathFn = func() (string, error) { return path, nil }
 	t.Cleanup(func() { configFilePathFn = orig })
-	if err := configCmd([]string{"check"}); err == nil || !strings.Contains(err.Error(), "provider.model") {
-		t.Fatalf("missing model must be named precisely, got: %v", err)
+	os.WriteFile(path, []byte(`{"provider": {"base_url": "http://127.0.0.1:9/v1", "model": ""}}`), 0o644)
+	if err := configCmd([]string{"check"}); err == nil || !strings.Contains(err.Error(), "could not list models") {
+		t.Fatalf("unresolvable model must surface discovery guidance, got: %v", err)
 	}
 
 	// a valid minimal config passes
-	path := filepath.Join(t.TempDir(), "config.json")
-	configFilePathFn = func() (string, error) { return path, nil }
 	os.WriteFile(path, []byte(`{"provider": {"base_url": "http://192.168.50.206:8888/v1", "model": "GLM-5.3-Flash"}}`), 0o644)
 	if err := configCmd([]string{"check"}); err != nil {
 		t.Fatalf("valid config must pass: %v", err)

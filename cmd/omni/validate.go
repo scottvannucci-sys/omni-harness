@@ -40,9 +40,10 @@ func validateConfig(c *cfg) error {
 	if u, err := url.Parse(c.BaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return fmt.Errorf("provider.base_url %q is not a valid http(s) URL", c.BaseURL)
 	}
-	if c.Model == "" {
-		return fmt.Errorf("provider.model is empty — set the model id your endpoint serves")
-	}
+	// NOTE: an empty provider.model is VALID — serve resolves it from the
+	// endpoint's /models (resolveModel); validation must not reject that
+	// contract. Callers that cannot resolve it surface resolveModel's
+	// precise error instead ("could not list models … set OMNI_MODEL").
 	if c.sandboxMemMB < 0 {
 		return fmt.Errorf("safety.max_process_memory_mb must be >= 0 (got %d; 0 disables the cap)", c.sandboxMemMB)
 	}
@@ -103,6 +104,11 @@ func configCmd(args []string) error {
 	}
 	c := loadConfig()
 	if err := validateConfig(&c); err != nil {
+		return fmt.Errorf("config is invalid: %v", err)
+	}
+	// an empty model is resolved (auto-discovered) like serve does; if that
+	// fails, surface its precise guidance rather than a generic complaint
+	if _, err := resolveModel(c); err != nil {
 		return fmt.Errorf("config is invalid: %v", err)
 	}
 	if p, err := configFilePath(); err == nil {
