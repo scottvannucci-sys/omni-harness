@@ -66,10 +66,16 @@ func TestGUIComposerToolbar(t *testing.T) {
 	if strings.Contains(indexHTML, "modelSel.style.display") {
 		t.Error("model dropdown must never hide itself — the current model is an active choice")
 	}
-	for _, want := range []string{`id="thinkSel"`, `thinking: low`, `thinking: high`, `id="spawnBtn"`, `agent.spawn`} {
+	for _, want := range []string{`id="thinkSel"`, `thinking: low`, `thinking: high`, `id="spawnBtn"`, `agent.spawn`, `presetTask`, `saved ✓`} {
 		if !strings.Contains(indexHTML, want) {
 			t.Errorf("composer toolbar missing %s", want)
 		}
+	}
+	// the preset form must be self-contained — the first version stole the
+	// task from the composer (hidden behind the modal), so saves silently
+	// did nothing (field report)
+	if strings.Contains(indexHTML, "const task = input.value.trim()") {
+		t.Error("preset save still steals the task from the composer — the form must own its textarea")
 	}
 }
 

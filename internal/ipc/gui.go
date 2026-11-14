@@ -1025,29 +1025,45 @@ function renderAgents() {
     r.appendChild(rm);
     p.appendChild(r);
   }
-  // add form
-  const nr = el('div', 'mrow');
-  const pn = el('input', 'minput'); pn.placeholder = 'name'; pn.style.width = '110px';
-  const pm = el('select', 'minput'); pm.style.width = '150px';
+  // add form — self-contained: the task template is typed HERE. (The first
+  // version stole it from the composer, which is hidden behind the modal —
+  // saves silently failed with empty tasks; field report v1.1.)
+  const nr = el('div'); nr.style.marginTop = '10px';
+  const prow1 = el('div'); prow1.style.cssText = 'display:flex;gap:8px;margin-bottom:6px;';
+  const pn = el('input', 'minput'); pn.placeholder = 'preset name'; pn.style.flex = '1';
+  const pm = el('select', 'minput');
   const def = el('option', null, 'model: default'); def.value = ''; pm.appendChild(def);
   for (const pr of (S.profiles || [])) { const o = el('option', null, 'model: ' + pr.name); o.value = pr.name; pm.appendChild(o); }
-  const pe = el('select', 'minput'); pe.style.width = '120px';
+  const pe = el('select', 'minput');
   for (const [v, l] of [['', 'effort: default'], ['low', 'effort: low'], ['medium', 'effort: medium'], ['high', 'effort: high'], ['off', 'effort: off']]) {
     const o = el('option', null, l); o.value = v; pe.appendChild(o);
   }
+  prow1.appendChild(pn); prow1.appendChild(pm); prow1.appendChild(pe);
+  const pt = el('textarea', 'minput'); pt.id = 'presetTask'; pt.rows = 3;
+  pt.placeholder = 'task template — complete instructions for the agent (it starts with no other context)';
+  pt.style.cssText = 'width:100%;resize:vertical;margin-bottom:6px;font:inherit;';
+  const prow2 = el('div'); prow2.style.cssText = 'display:flex;gap:8px;align-items:center;';
   const btn = el('button', 'mbtn primary', 'save preset');
+  const fb = el('span', 'sub');
   btn.onclick = async () => {
-    const task = input.value.trim();
-    if (!task) { note('type the task template in the composer first — it becomes the preset'); return; }
-    note('saving…');
+    if (!pn.value.trim()) { fb.style.color = 'var(--err)'; fb.textContent = 'a preset name is required'; return; }
+    if (!pt.value.trim()) { fb.style.color = 'var(--err)'; fb.textContent = 'the task template is required'; return; }
+    btn.disabled = true; btn.textContent = 'saving…'; fb.textContent = '';
     try {
-      const res = await rpc('settings.addAgentPreset', {name: pn.value, task, model: pm.value, effort: pe.value});
-      note(res.note || 'saved'); await openSettingsRefresh(); refreshPresets();
-    } catch (e) { note('failed: ' + e.message); }
+      const res = await rpc('settings.addAgentPreset', {name: pn.value, task: pt.value, model: pm.value, effort: pe.value});
+      btn.textContent = 'saved ✓'; fb.style.color = 'var(--ok)';
+      fb.textContent = (res.note || 'saved') + ' — it is in the preset dropdown by the spawn button';
+      pn.value = ''; pt.value = '';
+      await openSettingsRefresh(); await refreshPresets();
+      setTimeout(() => { btn.textContent = 'save preset'; btn.disabled = false; fb.textContent = ''; }, 2500);
+    } catch (e) {
+      btn.disabled = false; btn.textContent = 'save preset';
+      fb.style.color = 'var(--err)'; fb.textContent = 'failed: ' + e.message;
+    }
   };
-  nr.appendChild(pn); nr.appendChild(pm); nr.appendChild(pe); nr.appendChild(btn);
+  prow2.appendChild(btn); prow2.appendChild(fb);
+  nr.appendChild(prow1); nr.appendChild(pt); nr.appendChild(prow2);
   p.appendChild(nr);
-  p.appendChild(el('div', 'mnote', 'the task template is whatever is typed in the composer when you press save — write it there first'));
 }
 
 async function applyAgents(key, value) {
@@ -1260,6 +1276,7 @@ function renderSafety() {
 async function openSettingsRefresh() {
   S = await rpc('settings.get', {});
   renderSettings(); note('');
+  refreshPresets(); // keep the composer preset dropdown in sync after saves
 }
 
 // ── model quick switcher (composer row) ─────────────────────────────────
