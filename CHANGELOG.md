@@ -5,6 +5,19 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Delegation feedback: `agent_result` tool + completion announcements** —
+  the loop on spawned sub-agents is closed: the main agent can now poll a
+  spawned agent's result with `agent_result` (session id from `spawn_agent`;
+  returns status, tool-call count, token spend, and the final answer), and
+  when a spawned agent finishes, a **completion announcement is appended to
+  the parent session's transcript** (system-role, so the next turn sees it
+  naturally). `agent_result` only reads sessions *this server spawned* —
+  arbitrary session ids are refused. Spawned sessions are tracked in a
+  handler registry (agents, model-spawned agents, and board workers).
+- **Session pruning** — `omni sessions -prune N` deletes transcripts older
+  than N days; **dry run by default** (lists candidates, deletes nothing —
+  `-yes` required to actually delete); **board-linked sessions are always
+  kept**. Verified live: dry run leaves files untouched, `-yes` deletes.
 - **`spawn_agent` tool (model-driven sub-agents)** — the main agent can now
   spawn detached sub-agents itself, from chat: "spawn a sub-agent to
   research X while you do Y" just works. The tool routes through the same

@@ -11,6 +11,7 @@ import (
 	stdctx "context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"omni-harness/internal/provider"
 )
@@ -48,10 +49,46 @@ func (t spawnAgentTool) Exec(_ stdctx.Context, raw json.RawMessage) (string, err
 		return "", fmt.Errorf("%v — tell the user, and continue without the sub-agent", err)
 	}
 	return fmt.Sprintf("sub-agent spawned as session %s. It runs detached with its own context; "+
-		"its completion is announced when it finishes. Do not wait for it — tell the user what you delegated and continue.", sid), nil
+		"its completion is announced automatically, and you can fetch its result later with the agent_result tool using this session id. "+
+		"Tell the user what you delegated and continue.", sid), nil
 }
 
-// RegisterSpawnAgent adds the tool (called from RegisterBuiltins).
+// agentResultTool reads a spawned sub-agent's result (delegation feedback).
+type agentResultTool struct{ env *Env }
+
+func (t agentResultTool) Def() provider.ToolDef {
+	return provider.ToolDef{
+		Name: "agent_result",
+		Description: "Retrieve the result of a sub-agent you previously spawned with spawn_agent (pass the session id spawn_agent returned). " +
+			"Returns the agent's status, its final answer, and its token spend. Use it when your next step depends on a spawned agent's output.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{` +
+			`"sessionId":{"type":"string","description":"the session id spawn_agent returned"}},` +
+			`"required":["sessionId"]}`),
+	}
+}
+
+func (t agentResultTool) PermLevel() Permission { return PermReadOnly }
+
+func (t agentResultTool) Exec(_ stdctx.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(a.SessionID) == "" {
+		return "", fmt.Errorf("sessionId is required — it is the id spawn_agent returned when you spawned the agent")
+	}
+	out, err := t.env.AgentResult(a.SessionID)
+	if err != nil {
+		return "", fmt.Errorf("%v — if you no longer have the id, ask the user to check the session list", err)
+	}
+	return out, nil
+}
+
+// RegisterSpawnAgent adds the spawn + result tools (called from
+// RegisterBuiltins).
 func RegisterSpawnAgent(reg *Registry) {
 	_ = reg.Register(spawnAgentTool{env: reg.Env()})
+	_ = reg.Register(agentResultTool{env: reg.Env()})
 }

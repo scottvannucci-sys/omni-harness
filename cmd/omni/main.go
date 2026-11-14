@@ -533,8 +533,13 @@ func sessionsCmd(args []string) error {
 	grep := fs.String("grep", "", "only sessions whose transcript contains all terms (case-insensitive)")
 	view := fs.String("view", "", "pretty-print one session's transcript by id")
 	tail := fs.Int("tail", 0, "with -view: show only the last N messages")
+	pruneDays := fs.Int("prune", 0, "delete transcripts older than N days (except board-linked sessions); requires -yes")
+	yes := fs.Bool("yes", false, "with -prune: actually delete (default is a dry run)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *pruneDays > 0 {
+		return sessionsPrune(c, *pruneDays, *yes)
 	}
 	if *view != "" {
 		path, err := sessionIDArg(c.sessionsDir, *view)

@@ -88,6 +88,29 @@ func TestAgentPresetCRUD(t *testing.T) {
 	}
 }
 
+func TestAgentResultRefusesUnspawnedSessions(t *testing.T) {
+	// security: agent_result only reads sessions THIS server spawned —
+	// otherwise any session id would be readable from a tool call
+	h, _ := testServeHandler(t, []provider.FakeStep{})
+	_, err := h.agentResult("20260101-000000-xxxx")
+	if err == nil || !strings.Contains(err.Error(), "was not spawned by this server") {
+		t.Fatalf("unspawned session must be refused: %v", err)
+	}
+	// a spawned session reads fine (create its transcript first — agent_result
+	// loads the file by id)
+	sess := mustSession(t, h)
+	sess.Append(provider.Message{Role: provider.RoleUser, Content: "task"})
+	sess.Append(provider.Message{Role: provider.RoleAssistant, Content: "sub-agent answer", Meta: &provider.Meta{}})
+	h.trackSpawned(sess.ID, "agent", "")
+	res, err := h.agentResult(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "done" || res.FinalText != "sub-agent answer" || res.SessionID != sess.ID {
+		t.Fatalf("spawned read wrong: %+v", res)
+	}
+}
+
 func TestSpawnDetachedHonorsPresetProfileAndEffort(t *testing.T) {
 	// an effort-capturing provider proves both the preset's provider swap
 	// and the effort override reach the turn

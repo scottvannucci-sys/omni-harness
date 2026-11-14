@@ -51,6 +51,11 @@ type serveHandler struct {
 	workers     int                 // running board workers (capped)
 	dispatching bool                // auto-pickup dispatch in progress
 	listeners   []net.Listener      // open listeners (closed on shutdown)
+	activeSess  string              // session the user is interacting with (completion announcements)
+
+	// spawned-session registry (v1.1 delegation feedback): sessions this
+	// server spawned (agents + workers) — agent_result can only read these
+	spawned map[string]*spawnedInfo
 
 	emitters []ipc.Emitter // every attached connection sees every stream
 }
@@ -161,6 +166,21 @@ func (h *serveHandler) ensureWorkspace(name string) (*wsState, error) {
 			return "", fmt.Errorf("%s", rpcErr.Message)
 		}
 		return sid, nil
+	})
+	eng.Tools.Env().SetAgentResulter(func(sessionID string) (string, error) {
+		res, err := h.agentResult(sessionID)
+		if err != nil {
+			return "", err
+		}
+		out := "status: " + res.Status + " · tool calls: " + fmt.Sprint(res.ToolCalls) +
+			" · tokens: " + fmt.Sprint(res.TokensIn) + "/" + fmt.Sprint(res.TokensOut)
+		if res.ErrHint != "" {
+			out += " · " + res.ErrHint
+		}
+		if res.Status == "running" {
+			return out + "\n(the agent is still running — poll again later)", nil
+		}
+		return out + "\nfinal answer:\n" + res.FinalText, nil
 	})
 	ws := &wsState{
 		name:        name,
@@ -375,6 +395,7 @@ func (h *serveHandler) SessionNew() (ipc.SessionNewResult, *ipc.RPCError) {
 	h.mu.Lock()
 	ws.open[s.ID] = &serveSession{sess: s}
 	h.sid2ws[s.ID] = ws.name
+	h.activeSess = s.ID // completion announcements land in the newest session
 	h.mu.Unlock()
 	return ipc.SessionNewResult{SessionID: s.ID}, nil
 }
@@ -419,6 +440,7 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 		ws.open[id] = &serveSession{sess: s}
 	}
 	h.sid2ws[id] = ws.name
+	h.activeSess = id // the resumed session receives completion announcements
 	snap := h.snapshotLocked(s)
 	h.mu.Unlock()
 	return ipc.SessionResumeResult{SessionID: s.ID, Snapshot: snap}, nil
@@ -874,6 +896,7 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 	ws.open[s.ID] = &serveSession{sess: s, activeCancel: cancel, activeRunning: true, turnStart: time.Now()}
 	h.sid2ws[s.ID] = ws.name
 	h.mu.Unlock()
+	h.trackSpawned(s.ID, workerName, cardID)
 
 	// worker turn: detached (returns immediately); notifications stream via
 	// the session-tagged broadcast, the board refreshes on card changes
@@ -1075,7 +1098,8 @@ func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.R
 	ws.open[s.ID] = &serveSession{sess: s, activeCancel: cancel, activeRunning: true, turnStart: time.Now()}
 	h.sid2ws[s.ID] = ws.name
 	h.mu.Unlock()
-
+	h.trackSpawned(s.ID, label, "")
+	parentSession := h.activeParentSession() // completion announcements land here
 	ws.engine.Events().Worker("-", s.ID, label, "spawned")
 	go func() {
 		runErr := ws.engine.RunTurn(opts, serveListener{h: h, sid: s.ID}, ctx, s, text)
@@ -1103,9 +1127,168 @@ func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.R
 		}
 		ws.engine.Events().Worker("-", s.ID, label, "ended:"+outcome.Reason)
 		h.emitTurn(s.ID, ipc.NotifyTurnComplete, outcome)
+		// delegation feedback: announce the result INTO the spawning
+		// session's transcript so its next turn naturally sees it
+		h.injectCompletion(parentSession, s.ID, outcome)
 		h.maybeDispatch()
 	}()
 	return s.ID, nil
+}
+
+// activeParentSession returns the session the user last interacted with
+// (new/resume/submit set it), or nil.
+func (h *serveHandler) activeParentSession() *session.Session {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	sid := h.activeSess
+	if sid == "" {
+		return nil
+	}
+	name, ok := h.sid2ws[sid]
+	if !ok {
+		return nil
+	}
+	if st := h.ws[name].open[sid]; st != nil {
+		return st.sess
+	}
+	return nil
+}
+
+// injectCompletion appends a completion announcement for a spawned session
+// into the parent session's transcript (best-effort: skipped when the
+// parent is nil or mid-turn). It is a system-role message so the parent
+// agent naturally reads it on its next turn without the GUI bubbling it.
+func (h *serveHandler) injectCompletion(parent *session.Session, childID string, outcome ipc.TurnOutcome) {
+	if parent == nil {
+		return
+	}
+	h.mu.Lock()
+	if parent == nil {
+		h.mu.Unlock()
+		return
+	}
+	// never inject into a mid-flight parent turn
+	var running bool
+	for _, ws := range h.ws {
+		for _, st := range ws.open {
+			if st.sess != nil && st.sess.ID == parent.ID && st.activeRunning {
+				running = true
+			}
+		}
+	}
+	h.mu.Unlock()
+	if running {
+		return
+	}
+	res, err := h.agentResult(childID)
+	if err != nil {
+		return
+	}
+	summary := fmt.Sprintf("[sub-agent %s finished: %s] %s",
+		shortID(childID), outcome.Reason, clipSummary(res.FinalText, 600))
+	if outcome.Reason == "error" {
+		summary = fmt.Sprintf("[sub-agent %s FAILED: %v] %s", shortID(childID), outcome.Error, clipSummary(res.FinalText, 600))
+	}
+	_ = parent.Append(provider.Message{
+		Role:    provider.RoleSystem,
+		Content: summary,
+		Meta:    &provider.Meta{At: time.Now()},
+	})
+}
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func clipSummary(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "(no text output — inspect with agent_result)"
+	}
+	if len(s) > n {
+		return s[:n] + " …"
+	}
+	return s
+}
+
+// spawnedInfo tracks one session this server spawned (delegation feedback).
+type spawnedInfo struct {
+	Label     string // "agent" | "model-spawned" | "worker-…"
+	CardID    string // board card ("" for plain spawns)
+	StartedAt time.Time
+}
+
+// AgentResultData is what the agent_result tool returns about one spawned
+// session (v1.1 delegation feedback).
+type AgentResultData struct {
+	SessionID string
+	Status    string // "running" | "done" | ...
+	FinalText string // last assistant message
+	ToolCalls int
+	TokensIn  int
+	TokensOut int
+	ErrHint   string // "one or more tool calls were denied" when present
+}
+
+func (h *serveHandler) trackSpawned(sid, label, cardID string) {
+	h.mu.Lock()
+	if h.spawned == nil {
+		h.spawned = map[string]*spawnedInfo{}
+	}
+	h.spawned[sid] = &spawnedInfo{Label: label, CardID: cardID, StartedAt: time.Now()}
+	h.mu.Unlock()
+}
+
+func (h *serveHandler) isSpawned(sid string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.spawned[sid] != nil
+}
+
+// agentResult reads a spawned session's transcript and summarizes it for
+// the parent agent (delegation feedback, DECISIONS #41).
+func (h *serveHandler) agentResult(sid string) (*AgentResultData, error) {
+	if !h.isSpawned(sid) {
+		return nil, fmt.Errorf("session %q was not spawned by this server — agent_result only reads spawned agents; use `omni sessions -view %s` to inspect arbitrary sessions", sid, sid)
+	}
+	ws := h.wsFor(sid)
+	h.mu.Lock()
+	st := ws.open[sid]
+	status := "done"
+	if st == nil {
+		status = "exited"
+	} else if st.activeRunning {
+		status = "running"
+	}
+	h.mu.Unlock()
+
+	path, err := sessionIDArg(ws.sessionsDir, sid)
+	if err != nil {
+		return nil, err
+	}
+	trans, err := session.Load(path)
+	if err != nil {
+		return nil, fmt.Errorf("could not load the transcript of %s: %v", sid, err)
+	}
+	defer trans.Close()
+
+	out := &AgentResultData{SessionID: sid, Status: status}
+	out.TokensIn, out.TokensOut = trans.TotalIn, trans.TotalOut
+	for _, m := range trans.Messages {
+		if m.Role == provider.RoleTool {
+			out.ToolCalls++
+			if m.Meta != nil && m.Meta.Denied {
+				out.ErrHint = "one or more tool calls were denied"
+			}
+		}
+		if m.Role == provider.RoleAssistant && strings.TrimSpace(m.Content) != "" {
+			out.FinalText = m.Content // last assistant text wins
+		}
+	}
+	return out, nil
 }
 
 func (h *serveHandler) Snapshot(id string) (ipc.Snapshot, *ipc.RPCError) {
@@ -1323,13 +1506,29 @@ func serveCmd(args []string) error {
 		h.maybeDispatch()
 	})
 	// the MODEL can spawn detached sub-agents (spawn_agent tool): same
-	// caps and session-routed notifications as GUI spawns
+	// caps and session-routed notifications as GUI spawns; agent_result
+	// reads their transcripts back
 	h.activeWS().engine.Tools.Env().SetAgentSpawner(func(task string) (string, error) {
 		sid, rpcErr := h.spawnDetached(task, "model-spawned", "")
 		if rpcErr != nil {
 			return "", fmt.Errorf("%s", rpcErr.Message)
 		}
 		return sid, nil
+	})
+	h.activeWS().engine.Tools.Env().SetAgentResulter(func(sessionID string) (string, error) {
+		res, err := h.agentResult(sessionID)
+		if err != nil {
+			return "", err
+		}
+		out := "status: " + res.Status + " · tool calls: " + fmt.Sprint(res.ToolCalls) +
+			" · tokens: " + fmt.Sprint(res.TokensIn) + "/" + fmt.Sprint(res.TokensOut)
+		if res.ErrHint != "" {
+			out += " · " + res.ErrHint
+		}
+		if res.Status == "running" {
+			return out + "\n(the agent is still running — poll again later)", nil
+		}
+		return out + "\nfinal answer:\n" + res.FinalText, nil
 	})
 	// auto-pickup: drain pre-existing todo cards at boot (opt-in)
 	if c.autoPickup {

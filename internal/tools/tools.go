@@ -33,6 +33,11 @@ type Env struct {
 	// there). Returns the new session id.
 	agentSpawner func(task string) (string, error)
 
+	// agentResulter (v1.1 delegation feedback): reads a spawned agent's
+	// result by session id (serve wires it to the transcript reader; the
+	// handler refuses sessions it didn't spawn).
+	agentResulter func(sessionID string) (string, error)
+
 	mu        sync.Mutex
 	readFiles map[string]struct{} // absolute paths read this session (write_file gate)
 }
@@ -81,6 +86,17 @@ func (e *Env) SpawnAgent(task string) (string, error) {
 		return "", fmt.Errorf("no agent spawner is installed in this mode — spawn agents from the GUI, or use the task tool for synchronous subtasks")
 	}
 	return e.agentSpawner(task)
+}
+
+// SetAgentResulter installs the spawned-agent result hook (serve-side).
+func (e *Env) SetAgentResulter(f func(sessionID string) (string, error)) { e.agentResulter = f }
+
+// AgentResult reads a spawned agent's result, if the hook is installed.
+func (e *Env) AgentResult(sessionID string) (string, error) {
+	if e.agentResulter == nil {
+		return "", fmt.Errorf("no agent result reader is installed in this mode — use `omni sessions -view <id>` instead")
+	}
+	return e.agentResulter(sessionID)
 }
 
 func (e *Env) MarkRead(absPath string) {
