@@ -103,4 +103,11 @@ func TestGUIShellMarkup(t *testing.T) {
 	if !strings.Contains(indexHTML, "footText.innerHTML") {
 		t.Error("version must be written into #footText")
 	}
+	// regression (polish 3, field report): a `\\'` escape inside a JS
+	// single-quoted string is an escaped backslash + string TERMINATOR —
+	// one SyntaxError kills the whole script and the GUI shows
+	// "connecting…" forever. The embedded page must never contain one.
+	if strings.Contains(indexHTML, `\\'`) {
+		t.Error("indexHTML contains a backslash-quote escape — this is a JS syntax error that dead-loads the entire GUI")
+	}
 }

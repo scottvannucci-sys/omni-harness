@@ -771,7 +771,7 @@ form.onsubmit = async ev => {
 // spin up a sub-agent from the composer text (no board card needed)
 spawnBtn.onclick = async () => {
   const text = input.value.trim();
-  if (!text) { row('▸', 'type the agent\\'s task in the composer first, then press spawn', 'warn'); return; }
+  if (!text) { row('▸', 'type the agent task in the composer first, then press spawn', 'warn'); return; }
   input.value = ''; autoGrow();
   row('▸', 'spawning sub-agent…', 'dim');
   try {
