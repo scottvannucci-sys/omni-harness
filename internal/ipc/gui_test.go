@@ -59,6 +59,20 @@ func TestGUIActivityModel(t *testing.T) {
 	}
 }
 
+func TestGUIComposerToolbar(t *testing.T) {
+	// the model dropdown must ALWAYS be populated with the current model —
+	// hiding it when no profiles exist made the model look unconfigured
+	// (found in the field); thinking dropdown + spawn button live beside it
+	if strings.Contains(indexHTML, "modelSel.style.display") {
+		t.Error("model dropdown must never hide itself — the current model is an active choice")
+	}
+	for _, want := range []string{`id="thinkSel"`, `thinking: low`, `thinking: high`, `id="spawnBtn"`, `agent.spawn`} {
+		if !strings.Contains(indexHTML, want) {
+			t.Errorf("composer toolbar missing %s", want)
+		}
+	}
+}
+
 func TestGUIShellMarkup(t *testing.T) {
 	for _, want := range []string{
 		`id="side"`, `id="openList"`, `id="recentList"`, `id="projList"`,

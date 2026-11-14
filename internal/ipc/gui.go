@@ -1137,7 +1137,10 @@ async function openSettingsRefresh() {
   renderSettings(); note('');
 }
 
-// ── model quick switcher (topbar) ───────────────────────────────────────
+// ── model quick switcher (composer row) ─────────────────────────────────
+// ALWAYS visible: the current model is an active choice, not a hidden one
+// (hiding it when no profiles exist made the model look unconfigured —
+// found in the field). Inactive profiles appear as switch options.
 async function refreshModelSel() {
   try {
     S = await rpc('settings.get', {});
@@ -1145,9 +1148,8 @@ async function refreshModelSel() {
     const cur = el('option', null, S.model + ' (current)'); cur.value = '__current__'; modelSel.appendChild(cur);
     for (const pr of (S.profiles || [])) {
       if (pr.active) continue;
-      const o = el('option', null, pr.name); o.value = pr.name; modelSel.appendChild(o);
+      const o = el('option', null, pr.name + ' · ' + pr.model); o.value = pr.name; modelSel.appendChild(o);
     }
-    modelSel.style.display = (S.profiles && S.profiles.some(pr => !pr.active)) ? '' : 'none';
   } catch {}
 }
 modelSel.onchange = async () => {

@@ -150,11 +150,17 @@ func (h *serveHandler) ensureWorkspace(name string) (*wsState, error) {
 		h.emitTurn("", ipc.NotifyJobOutput, map[string]any{"jobId": jobID, "chunk": chunk, "workspace": name})
 	})
 	// board tool mutations refresh GUIs and feed auto-pickup in every
-	// workspace (the dispatch label uses the active workspace; the refresh
-	// signal is what matters)
+	// workspace; the model's spawn_agent tool routes through the handler
 	eng.Tools.Env().SetBoardOnChange(func() {
 		h.notifyBoardChanged()
 		h.maybeDispatch()
+	})
+	eng.Tools.Env().SetAgentSpawner(func(task string) (string, error) {
+		sid, rpcErr := h.spawnDetached(task, "model-spawned")
+		if rpcErr != nil {
+			return "", fmt.Errorf("%s", rpcErr.Message)
+		}
+		return sid, nil
 	})
 	ws := &wsState{
 		name:        name,
@@ -1003,9 +1009,20 @@ func (h *serveHandler) AgentSpawn(text string) (ipc.AgentStartResult, *ipc.RPCEr
 	if text == "" {
 		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "task text is required — type what the agent should do, then press spawn"}
 	}
+	sid, rpcErr := h.spawnDetached(text, "agent")
+	if rpcErr != nil {
+		return ipc.AgentStartResult{}, rpcErr
+	}
+	return ipc.AgentStartResult{SessionID: sid}, nil
+}
+
+// spawnDetached is the shared spawn path for GUI spawns and the model's
+// spawn_agent tool: slot cap → spend cap → session → detached turn.
+// label names the spawner in the event log ("agent" / "worker-…").
+func (h *serveHandler) spawnDetached(text, label string) (string, *ipc.RPCError) {
 	ws := h.activeWS()
 	if ws.spend.OverCap(h.cfg.dailyTokenCap) {
-		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf(
+		return "", &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf(
 			"daily token cap reached (%d of %d today) — agent spawn paused until midnight",
 			ws.spend.Today(), h.cfg.dailyTokenCap)}
 	}
@@ -1013,7 +1030,7 @@ func (h *serveHandler) AgentSpawn(text string) (ipc.AgentStartResult, *ipc.RPCEr
 	if h.workers >= h.cfg.maxWorkers {
 		n := h.cfg.maxWorkers
 		h.mu.Unlock()
-		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf("worker cap reached (%d) — wait for an agent to finish or raise agents.max_workers", n)}
+		return "", &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf("worker cap reached (%d) — wait for an agent to finish or raise agents.max_workers", n)}
 	}
 	h.workers++ // reserve; released on every path below
 	h.mu.Unlock()
@@ -1026,7 +1043,7 @@ func (h *serveHandler) AgentSpawn(text string) (ipc.AgentStartResult, *ipc.RPCEr
 	s, err := session.Create(ws.sessionsDir)
 	if err != nil {
 		releaseSlot()
-		return ipc.AgentStartResult{}, rpcInternal(err)
+		return "", rpcInternal(err)
 	}
 	h.mu.Lock()
 	ctx, cancel := stdctx.WithCancel(stdctx.Background())
@@ -1034,7 +1051,7 @@ func (h *serveHandler) AgentSpawn(text string) (ipc.AgentStartResult, *ipc.RPCEr
 	h.sid2ws[s.ID] = ws.name
 	h.mu.Unlock()
 
-	ws.engine.Events().Worker("-", s.ID, "agent", "spawned")
+	ws.engine.Events().Worker("-", s.ID, label, "spawned")
 	go func() {
 		runErr := ws.engine.RunTurn(engine.TurnOpts{}, serveListener{h: h, sid: s.ID}, ctx, s, text)
 		ws.spend.Add(s.TotalIn + s.TotalOut)
@@ -1059,11 +1076,11 @@ func (h *serveHandler) AgentSpawn(text string) (ipc.AgentStartResult, *ipc.RPCEr
 			outcome.Reason = "error"
 			outcome.Error = runErr.Error()
 		}
-		ws.engine.Events().Worker("-", s.ID, "agent", "ended:"+outcome.Reason)
+		ws.engine.Events().Worker("-", s.ID, label, "ended:"+outcome.Reason)
 		h.emitTurn(s.ID, ipc.NotifyTurnComplete, outcome)
 		h.maybeDispatch()
 	}()
-	return ipc.AgentStartResult{SessionID: s.ID}, nil
+	return s.ID, nil
 }
 
 func (h *serveHandler) Snapshot(id string) (ipc.Snapshot, *ipc.RPCError) {
@@ -1279,6 +1296,15 @@ func serveCmd(args []string) error {
 	h.activeWS().engine.Tools.Env().SetBoardOnChange(func() {
 		h.notifyBoardChanged()
 		h.maybeDispatch()
+	})
+	// the MODEL can spawn detached sub-agents (spawn_agent tool): same
+	// caps and session-routed notifications as GUI spawns
+	h.activeWS().engine.Tools.Env().SetAgentSpawner(func(task string) (string, error) {
+		sid, rpcErr := h.spawnDetached(task, "model-spawned")
+		if rpcErr != nil {
+			return "", fmt.Errorf("%s", rpcErr.Message)
+		}
+		return sid, nil
 	})
 	// auto-pickup: drain pre-existing todo cards at boot (opt-in)
 	if c.autoPickup {

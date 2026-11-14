@@ -28,6 +28,11 @@ type Env struct {
 	// the kanban board (serve wires it to a GUI refresh notification)
 	boardOnChange func()
 
+	// agentSpawner (v1.1): lets the MODEL spawn a detached sub-agent
+	// (serve wires it to the handler's spawn path — slot/spend caps apply
+	// there). Returns the new session id.
+	agentSpawner func(task string) (string, error)
+
 	mu        sync.Mutex
 	readFiles map[string]struct{} // absolute paths read this session (write_file gate)
 }
@@ -65,6 +70,18 @@ func (e *Env) Sandbox() (bool, int) { return e.sandboxOn, e.sandboxMemMB }
 
 // SetBoardOnChange installs the kanban-board mutation hook.
 func (e *Env) SetBoardOnChange(f func()) { e.boardOnChange = f }
+
+// SetAgentSpawner installs the detached sub-agent spawn hook (serve-side;
+// nil = the spawn_agent tool refuses with guidance).
+func (e *Env) SetAgentSpawner(f func(task string) (string, error)) { e.agentSpawner = f }
+
+// SpawnAgent runs the hook, if installed.
+func (e *Env) SpawnAgent(task string) (string, error) {
+	if e.agentSpawner == nil {
+		return "", fmt.Errorf("no agent spawner is installed in this mode — spawn agents from the GUI, or use the task tool for synchronous subtasks")
+	}
+	return e.agentSpawner(task)
+}
 
 func (e *Env) MarkRead(absPath string) {
 	e.mu.Lock()
@@ -110,6 +127,7 @@ func (r *Registry) RegisterBuiltins() error {
 		}
 	}
 	RegisterBoardTools(r)
+	RegisterSpawnAgent(r)
 	return nil
 }
 

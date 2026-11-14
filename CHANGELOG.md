@@ -5,6 +5,18 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **`spawn_agent` tool (model-driven sub-agents)** — the main agent can now
+  spawn detached sub-agents itself, from chat: "spawn a sub-agent to
+  research X while you do Y" just works. The tool routes through the same
+  serve-side path as GUI spawns (slot cap, spend cap, session-routed
+  notifications), refuses too-vague tasks, degrades to guidance in modes
+  without a spawner (CLI), and the spawned agent's own tool calls remain
+  fully gated. Verified live: model spawned a worker that completed its
+  task unattended.
+- **Fixed**: the composer model dropdown hid itself when no model *profiles*
+  were saved, making an auto-discovered model look unconfigured — it is now
+  always visible showing the current model (profiles appear as switch
+  options beneath it).
 - **Composer toolbar (inspired by your video): model dropdown, thinking
   dropdown, spawn agent** — the model quick-switcher moved from the topbar
   into the composer row (like modern chat UIs); a **thinking dropdown**
