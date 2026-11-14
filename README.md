@@ -84,7 +84,7 @@ thinking (dimmed, or live with `-v`), and telemetry (`25.2 tok/s · ctx 10.6k/1.
 | Web lookups | the model fetches pages with the read-only `web_fetch` tool — no approval, no curl; text/JSON only |
 | Review mode | `safety.review_edits: true` routes file edits through approval with the diff shown in the prompt/banner |
 | Projects/workspaces | `"projects": { "alpha": "C:/path/to/alpha" }` — switch from the GUI sidebar; each workspace has its own sessions, `omni.md`, and tool root |
-| Kanban board + workers | every workspace has a board (`.omni/board.json`); the model tracks work with board tools, and **▶ worker** on a GUI card spawns a detached agent that claims the card, does the work in its own session, and parks it in review (cap: `agents.max_workers`) |
+| Kanban board + workers | every workspace has a board (`.omni/board.json`); the model tracks work with board tools, and **▶ worker** on a GUI card spawns a detached agent that claims the card, does the work in its own session, and parks it in review (cap: `agents.max_workers`; auto-pickup: `agents.auto_pickup`; daily spend cap: `agents.daily_token_cap`; stale claims auto-release after `agents.claim_timeout_minutes`) |
 | Web GUI | `omni serve --http 127.0.0.1:8460` — modern app shell: sidebar (projects, sessions, tools, MCP servers), centered chat, markdown rendering, live telemetry, session tabs; token auth on first open |
 | Background jobs, live | started with `background:true`, output streams into every surface (`[job-001] …`) while the job runs; `job_output`/`job_kill` from the model |
 | Input comfort | chat: trailing `\` for multi-line prompts, `/history` + `/h<N>` recall; TUI/GUI: ↑/↓ recall; GUI: session dropdown + New |

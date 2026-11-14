@@ -5,6 +5,18 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Tier-A production guardrails** — a **daily token cap**
+  (`agents.daily_token_cap`; per-workspace counter at `.omni/spend.json`,
+  resets at local midnight) pauses new turns and worker dispatch when
+  today's aggregate is spent, with clear guidance; optional **cost
+  display** via `price_per_mtok` (per model profile or a default) shown in
+  settings; a **stale-claim reaper** (`agents.claim_timeout_minutes`,
+  default 30) auto-releases board claims whose worker is gone back to todo
+  with an explanatory note (actively running workers are never reaped;
+  reaper runs on every dispatch tick and the 1-minute ticker, independent
+  of auto-pickup); **GUI notifications** — a desktop toast (Notification
+  API, graceful when denied) when a card reaches review or a background
+  worker errors, and a review-count badge on the active project.
 - **Production-readiness round** — `omni serve` shuts down **gracefully**
   (first Ctrl-C drains running turns up to 10s, second forces; sessions
   closed; `--pidfile` for service managers); a **structured event log** at

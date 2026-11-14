@@ -600,6 +600,7 @@ type SettingsSnapshot struct {
 	AllowReadonly bool                `json:"allowReadonly"`
 	ReviewEdits   bool                `json:"reviewEdits"`
 	MaxTurnTokens int                 `json:"maxTurnTokens"`
+	Spend         SpendInfo           `json:"spend"`
 }
 
 // UIModelProfile is one saved model preset in the picker.
@@ -634,6 +635,14 @@ type AgentStartResult struct {
 type SettingsSetResult struct {
 	OK   bool   `json:"ok"`
 	Note string `json:"note,omitempty"`
+}
+
+// SpendInfo is today's token usage for the GUI/doctor.
+type SpendInfo struct {
+	Tokens    int     `json:"tokens"`
+	Cap       int     `json:"cap,omitempty"`
+	PriceMTok float64 `json:"pricePerMTok,omitempty"` // resolved from the active profile or agents default
+	CostUSD   float64 `json:"costUsd,omitempty"`
 }
 
 // Emit serializes and writes one notification on this connection. Errors

@@ -273,6 +273,13 @@ function renderSidebar() {
     const b = document.createElement('button');
     b.className = 'sideitem' + (pr.active ? ' active' : '');
     b.textContent = pr.name;
+    if (pr.active) {
+      const badge = document.createElement('span');
+      badge.id = 'reviewBadge';
+      badge.className = 'badge m';
+      badge.style.marginLeft = '6px';
+      b.appendChild(badge);
+    }
     b.title = pr.path;
     b.onclick = async () => {
       if (pr.active) return;
@@ -485,6 +492,7 @@ function handleNotif(n) {
       break;
     case 'board.updated':
       if (boardPane.className === 'active') renderBoard();
+      refreshBoardBadges(); // review badge + toast on transitions
       break;
     case 'turn.complete':
       closeStream(sid);
@@ -492,6 +500,7 @@ function handleNotif(n) {
       row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : '') + ' · ' + (p.durationMs || 0) + 'ms · tokens ' + (p.tokensIn || 0) + '/' + (p.tokensOut || 0), cls, sid);
       renderRecent();
       if (boardPane.className === 'active') renderBoard(); // workers move cards
+      if (p.reason === 'error' && sid !== activeSid) toast('omni: worker error', 'session ' + (sid || '').slice(0, 8) + ': ' + (p.error || '').slice(0, 120));
       break;
     case 'usage':
       if (sid && sid !== activeSid) break; // telemetry belongs to the visible tab
@@ -846,6 +855,7 @@ function setPane(p) {
 async function renderBoard() {
   try {
     const snap = await rpc('board.get', {});
+    refreshBoardBadges(snap);
     boardPane.innerHTML = '';
     for (const col of COLS) {
       const colEl = el('div', 'bcol');
@@ -894,6 +904,41 @@ async function renderBoard() {
       boardPane.appendChild(colEl);
     }
   } catch (e) { boardPane.innerHTML = ''; boardPane.appendChild(el('div', 'mnote', 'board unavailable: ' + e.message)); }
+}
+
+// ── board notifications + review badge (v1.1 Tier-A) ────────────────────
+// Unattended workers are only useful if you hear about it: a desktop toast
+// (Notification API, graceful when denied) fires when a card REACHES
+// review, and the projects section shows a badge with the review count.
+let lastReviewIds = {}; // cards seen in review last refresh
+let toastAsked = false;
+
+function toast(title, body) {
+  if (!('Notification' in window)) return;
+  if (Notification.permission === 'granted') {
+    try { new Notification(title, {body}); } catch {}
+  } else if (!toastAsked && Notification.permission !== 'denied') {
+    toastAsked = true;
+    Notification.requestPermission(); // best-effort; a later event will toast
+  }
+}
+
+async function refreshBoardBadges(pre) {
+  try {
+    const snap = pre || await rpc('board.get', {});
+    const inReview = snap.cards.filter(c => c.column === 'review');
+    const badgeEl = document.getElementById('reviewBadge');
+    if (badgeEl) badgeEl.textContent = inReview.length || '';
+    // toast only on NEW arrivals (not on first paint of a reload)
+    if (Object.keys(lastReviewIds).length) {
+      for (const c of inReview) {
+        if (!lastReviewIds[c.id]) toast('omni: card ready for review', c.id + ' — ' + c.title);
+      }
+    }
+    lastReviewIds = {};
+    for (const c of inReview) lastReviewIds[c.id] = true;
+    // worker errors arrive as turn.complete reason=error (handled there)
+  } catch {}
 }
 </script>
 </body>

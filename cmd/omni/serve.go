@@ -28,6 +28,7 @@ import (
 	"omni-harness/internal/ipc"
 	"omni-harness/internal/provider"
 	"omni-harness/internal/session"
+	"omni-harness/internal/spend"
 	"omni-harness/internal/tools"
 )
 
@@ -61,6 +62,7 @@ type wsState struct {
 	sessionsDir string
 	engine      *engine.Engine
 	open        map[string]*serveSession
+	spend       *spend.Tracker // daily token total for this workspace
 }
 
 // serveSession is the live state of one open session.
@@ -86,7 +88,7 @@ func newServeHandler(c cfg) (*serveHandler, error) {
 	if err != nil {
 		return nil, err
 	}
-	def := &wsState{name: "default", path: workDir, sessionsDir: c.sessionsDir, engine: eng, open: map[string]*serveSession{}}
+	def := &wsState{name: "default", path: workDir, sessionsDir: c.sessionsDir, engine: eng, open: map[string]*serveSession{}, spend: spend.New(spend.Path(workDir))}
 	h := &serveHandler{
 		cfg:    c,
 		ws:     map[string]*wsState{"default": def},
@@ -160,6 +162,7 @@ func (h *serveHandler) ensureWorkspace(name string) (*wsState, error) {
 		sessionsDir: filepath.Join(path, ".omni", "sessions"),
 		engine:      eng,
 		open:        map[string]*serveSession{},
+		spend:       spend.New(spend.Path(path)),
 	}
 	h.mu.Lock()
 	if existing := h.ws[name]; existing != nil { // raced with a parallel switch
@@ -415,6 +418,13 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 
 func (h *serveHandler) SubmitTurn(p ipc.TurnSubmitParams) *ipc.RPCError {
 	ws := h.wsFor(p.SessionID)
+	// daily token cap: refuse new work when today's aggregate is spent
+	// (running turns finish; the cap re-opens at local midnight)
+	if ws.spend.OverCap(h.cfg.dailyTokenCap) {
+		return &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf(
+			"daily token cap reached (%d of %d tokens today in this workspace) — dispatch is paused until midnight; raise agents.daily_token_cap if this is expected",
+			ws.spend.Today(), h.cfg.dailyTokenCap)}
+	}
 	h.mu.Lock()
 	st := ws.open[p.SessionID]
 	if st == nil {
@@ -444,7 +454,9 @@ func (h *serveHandler) SubmitTurn(p ipc.TurnSubmitParams) *ipc.RPCError {
 
 	// turns on different sessions run concurrently; each carries its own
 	// listener tagged with the session id
+	beforeIn, beforeOut := sess.TotalIn, sess.TotalOut
 	runErr := ws.engine.RunWithListener(serveListener{h: h, sid: p.SessionID}, ctx, sess, text)
+	ws.spend.Add((sess.TotalIn - beforeIn) + (sess.TotalOut - beforeOut))
 
 	h.mu.Lock()
 	st.activeRunning = false
@@ -760,6 +772,11 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 	if err != nil {
 		return ipc.AgentStartResult{}, rpcInternal(err)
 	}
+	if ws.spend.OverCap(h.cfg.dailyTokenCap) {
+		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf(
+			"daily token cap reached (%d of %d today) — worker dispatch paused until midnight",
+			ws.spend.Today(), h.cfg.dailyTokenCap)}
+	}
 	h.mu.Lock()
 	if h.workers >= h.cfg.maxWorkers {
 		h.mu.Unlock()
@@ -851,8 +868,10 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 	// worker turn: detached (returns immediately); notifications stream via
 	// the session-tagged broadcast, the board refreshes on card changes
 	ws.engine.Events().Worker(cardID, s.ID, workerName, "spawned")
+	beforeIn, beforeOut := s.TotalIn, s.TotalOut
 	go func() {
 		runErr := ws.engine.RunTurn(opts, serveListener{h: h, sid: s.ID}, ctx, s, prompt)
+		ws.spend.Add((s.TotalIn - beforeIn) + (s.TotalOut - beforeOut))
 		h.mu.Lock()
 		if st := ws.open[s.ID]; st != nil {
 			st.activeRunning = false
@@ -886,16 +905,59 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 	return ipc.AgentStartResult{SessionID: s.ID, CardID: cardID}, nil
 }
 
-// maybeDispatch auto-starts workers on unclaimed todo cards while capacity
-// remains (agents.auto_pickup). Serialized so concurrent triggers cannot
-// over-spawn; claim races degrade to a skipped card.
+// reapStaleClaims releases board claims whose worker is gone: a claim on
+// an in-progress card is stale when its linked session is not actively
+// running (or has none) and the claim is older than the timeout. Released
+// cards return to todo with an explanatory note so auto-pickup can retry
+// on a fresh worker. Timeout 0 = reaper off.
+func (h *serveHandler) reapStaleClaims() {
+	timeout := time.Duration(h.cfg.claimTimeoutMinutes) * time.Minute
+	if timeout <= 0 {
+		return
+	}
+	ws := h.activeWS()
+	b, err := board.Load(ws.path)
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	reaped := 0
+	for _, c := range b.Cards() {
+		if c.Agent == "" || c.Column != "in-progress" {
+			continue
+		}
+		if time.Since(c.Updated) < timeout {
+			continue
+		}
+		// actively running workers are never stale
+		if st := ws.open[c.Session]; st != nil && st.activeRunning {
+			continue
+		}
+		if err := b.Release(c.ID); err == nil {
+			_ = b.Move(c.ID, "todo")
+			_ = b.Note(c.ID, fmt.Sprintf("auto-released: claim was stale (no active worker for over %s)", timeout))
+			ws.engine.Events().Worker(c.ID, c.Session, c.Agent, "reaped")
+			reaped++
+		}
+	}
+	h.mu.Unlock()
+	if reaped > 0 {
+		h.notifyBoardChanged() // OUTSIDE the lock (DECISIONS #21 — a locked
+		// emitTurn self-deadlocks; caught by the reaper tests)
+	}
+}
+
+// maybeDispatch reaps stale claims (always — the reaper is independent of
+// auto-pickup) and then auto-starts workers on unclaimed todo cards while
+// capacity remains (agents.auto_pickup). Serialized so concurrent triggers
+// cannot over-spawn; claim races degrade to a skipped card.
 func (h *serveHandler) maybeDispatch() {
 	h.mu.Lock()
 	auto, ws := h.cfg.autoPickup, h.ws[h.active]
 	dispatching := h.dispatching
 	h.dispatching = true
 	h.mu.Unlock()
-	if !auto || dispatching || ws == nil {
+	if dispatching || ws == nil {
 		return
 	}
 	defer func() {
@@ -903,6 +965,10 @@ func (h *serveHandler) maybeDispatch() {
 		h.dispatching = false
 		h.mu.Unlock()
 	}()
+	h.reapStaleClaims() // free stale claims before (maybe) claiming new work
+	if !auto {
+		return
+	}
 	b, err := board.Load(ws.path)
 	if err != nil {
 		return
@@ -1144,6 +1210,14 @@ func serveCmd(args []string) error {
 			h.maybeDispatch()
 		}()
 	}
+	// reaper tick: stale-claim cleanup runs every minute even without
+	// auto-pickup (it is independent of dispatching)
+	go func() {
+		for {
+			time.Sleep(time.Minute)
+			h.maybeDispatch()
+		}
+	}()
 	// graceful shutdown: the first SIGINT starts the drain (wait up to 10s
 	// for running turns, then close sessions), a second forces immediate exit
 	ctx, stop := signal.NotifyContext(stdctx.Background(), os.Interrupt)

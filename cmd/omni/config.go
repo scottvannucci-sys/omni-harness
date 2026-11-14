@@ -33,10 +33,13 @@ type fileConfig struct {
 		ShowReasoning bool `json:"show_reasoning"`
 	} `json:"ui"`
 	Agents struct {
-		MaxWorkers          int  `json:"max_workers"`            // concurrent board workers (v1.1)
-		AutoPickup          bool `json:"auto_pickup"`            // workers claim new todo cards automatically (v1.1)
-		WorkerMaxTurnTokens int  `json:"worker_max_turn_tokens"` // per-worker output budget (0 = engine default)
-		WorkerMaxSteps      int  `json:"worker_max_steps"`       // per-worker step cap (0 = engine default)
+		MaxWorkers          int     `json:"max_workers"`            // concurrent board workers (v1.1)
+		AutoPickup          bool    `json:"auto_pickup"`            // workers claim new todo cards automatically (v1.1)
+		WorkerMaxTurnTokens int     `json:"worker_max_turn_tokens"` // per-worker output budget (0 = engine default)
+		WorkerMaxSteps      int     `json:"worker_max_steps"`       // per-worker step cap (0 = engine default)
+		DailyTokenCap       int     `json:"daily_token_cap"`        // aggregate tokens/day (0 = unlimited, v1.1)
+		ClaimTimeoutMinutes int     `json:"claim_timeout_minutes"`  // stale board claim auto-release (default 30 via defaults, 0 = off)
+		PricePerMTok        float64 `json:"price_per_mtok"`         // cost display for spend (v1.1)
 	} `json:"agents"`
 	Safety struct {
 		CommandDenyPatterns  []string `json:"command_deny_patterns"`
@@ -49,10 +52,11 @@ type fileConfig struct {
 	SessionsDir string            `json:"sessions_dir"`
 	Projects    map[string]string `json:"projects"` // name → absolute workspace path (v1.1)
 	Models      map[string]struct {
-		Backend string `json:"backend"` // "openai" | "ollama"
-		BaseURL string `json:"base_url"`
-		Model   string `json:"model"`
-		APIKey  string `json:"api_key,omitempty"`
+		Backend      string  `json:"backend"` // "openai" | "ollama"
+		BaseURL      string  `json:"base_url"`
+		Model        string  `json:"model"`
+		APIKey       string  `json:"api_key,omitempty"`
+		PricePerMTok float64 `json:"price_per_mtok,omitempty"` // optional cost display (v1.1)
 	} `json:"models"` // named model presets (v1.1); the active one is provider.*
 	MCP map[string]struct {
 		Command  string            `json:"command"`
@@ -80,16 +84,19 @@ type cfg struct {
 	reserveOutput         int // tokens kept for the model's reply when compacting
 	denyPatterns          []string
 	allowPatterns         []string
-	reviewEdits           bool // write/edit go through approval with a diff
-	defaultAllowReadonly  bool // curated read-only commands pre-approved (default true)
-	sandbox               bool // OS process sandbox (Job Objects); default true
-	sandboxMemMB          int  // per-process memory cap; default 2048 (0 = none)
-	subagents             bool // task tool enabled (v0.6); default true
-	maxWorkers            int  // concurrent board workers (v1.1); default 3
-	autoPickup            bool // workers auto-claim new todo cards (v1.1); default false
-	workerMaxTurnTokens   int  // per-worker output budget (v1.1); default 20000
-	workerMaxSteps        int  // per-worker step cap (v1.1); default 20
-	maxTurnTokens         int  // per-turn output budget (0 = unlimited)
+	reviewEdits           bool    // write/edit go through approval with a diff
+	defaultAllowReadonly  bool    // curated read-only commands pre-approved (default true)
+	sandbox               bool    // OS process sandbox (Job Objects); default true
+	sandboxMemMB          int     // per-process memory cap; default 2048 (0 = none)
+	subagents             bool    // task tool enabled (v0.6); default true
+	maxWorkers            int     // concurrent board workers (v1.1); default 3
+	autoPickup            bool    // workers auto-claim new todo cards (v1.1); default false
+	workerMaxTurnTokens   int     // per-worker output budget (v1.1); default 20000
+	workerMaxSteps        int     // per-worker step cap (v1.1); default 20
+	dailyTokenCap         int     // aggregate tokens/day across turns+workers (v1.1); 0 = unlimited
+	claimTimeoutMinutes   int     // stale board claim reaper (v1.1); default 30, 0 = off
+	pricePerMTok          float64 // default cost display (v1.1); 0 = hide
+	maxTurnTokens         int     // per-turn output budget (0 = unlimited)
 	mcpServers            map[string]mcpServerConfig
 	projects              map[string]string       // named workspaces (v1.1)
 	modelProfiles         map[string]modelProfile // named model presets (v1.1)
@@ -97,10 +104,11 @@ type cfg struct {
 
 // modelProfile is one saved endpoint+model preset.
 type modelProfile struct {
-	Backend string
-	BaseURL string
-	Model   string
-	APIKey  string
+	Backend      string
+	BaseURL      string
+	Model        string
+	APIKey       string
+	PricePerMTok float64
 }
 
 func configFilePath() (string, error) {
@@ -139,6 +147,7 @@ func loadConfig() cfg {
 		maxWorkers:           3,
 		workerMaxTurnTokens:  20000,
 		workerMaxSteps:       20,
+		claimTimeoutMinutes:  30,
 	}
 
 	if path, err := configFilePathFn(); err == nil {
@@ -217,7 +226,7 @@ func loadConfig() cfg {
 					if c.modelProfiles == nil {
 						c.modelProfiles = map[string]modelProfile{}
 					}
-					c.modelProfiles[name] = modelProfile{Backend: backend, BaseURL: m.BaseURL, Model: m.Model, APIKey: m.APIKey}
+					c.modelProfiles[name] = modelProfile{Backend: backend, BaseURL: m.BaseURL, Model: m.Model, APIKey: m.APIKey, PricePerMTok: m.PricePerMTok}
 				}
 				if fc.Engine.Subagents != nil {
 					c.subagents = *fc.Engine.Subagents
@@ -236,6 +245,15 @@ func loadConfig() cfg {
 				}
 				if fc.Agents.WorkerMaxSteps > 0 {
 					c.workerMaxSteps = fc.Agents.WorkerMaxSteps
+				}
+				if fc.Agents.DailyTokenCap > 0 {
+					c.dailyTokenCap = fc.Agents.DailyTokenCap
+				}
+				if fc.Agents.ClaimTimeoutMinutes > 0 {
+					c.claimTimeoutMinutes = fc.Agents.ClaimTimeoutMinutes
+				}
+				if fc.Agents.PricePerMTok > 0 {
+					c.pricePerMTok = fc.Agents.PricePerMTok
 				}
 				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
 					c.sessionsDir = v

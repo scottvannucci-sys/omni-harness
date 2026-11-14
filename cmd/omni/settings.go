@@ -48,18 +48,20 @@ func fileConfigFromCfg(c cfg) fileConfig {
 	fc.Projects = c.projects
 	if len(c.modelProfiles) > 0 {
 		fc.Models = map[string]struct {
-			Backend string `json:"backend"`
-			BaseURL string `json:"base_url"`
-			Model   string `json:"model"`
-			APIKey  string `json:"api_key,omitempty"`
+			Backend      string  `json:"backend"`
+			BaseURL      string  `json:"base_url"`
+			Model        string  `json:"model"`
+			APIKey       string  `json:"api_key,omitempty"`
+			PricePerMTok float64 `json:"price_per_mtok,omitempty"`
 		}{}
 		for name, m := range c.modelProfiles {
 			fc.Models[name] = struct {
-				Backend string `json:"backend"`
-				BaseURL string `json:"base_url"`
-				Model   string `json:"model"`
-				APIKey  string `json:"api_key,omitempty"`
-			}{m.Backend, m.BaseURL, m.Model, m.APIKey}
+				Backend      string  `json:"backend"`
+				BaseURL      string  `json:"base_url"`
+				Model        string  `json:"model"`
+				APIKey       string  `json:"api_key,omitempty"`
+				PricePerMTok float64 `json:"price_per_mtok,omitempty"`
+			}{m.Backend, m.BaseURL, m.Model, m.APIKey, m.PricePerMTok}
 		}
 	}
 	if len(c.mcpServers) > 0 {
@@ -135,6 +137,7 @@ func (h *serveHandler) SettingsGet() (ipc.SettingsSnapshot, *ipc.RPCError) {
 	payload := h.UIToolsInfo()
 	snap.Projects = payload.Projects
 	snap.Profiles = h.modelProfilesSnapshot()
+	snap.Spend = h.spendInfo()
 	for name, sc := range c.mcpServers {
 		count := 0
 		for _, t := range payload.Tools {
@@ -220,6 +223,31 @@ func (h *serveHandler) SetMCPSampling(name string, on bool) (ipc.SettingsSetResu
 		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("toggled for this session, but persisting failed: %v", saveErr))
 	}
 	return ipc.SettingsSetResult{OK: true, Note: "applies to newly built workspaces and after restart"}, nil
+}
+
+// spendInfo reports today's token usage + cap + estimated cost (pricing:
+// the active model profile's price_per_mtok, else agents.price_per_mtok).
+func (h *serveHandler) spendInfo() ipc.SpendInfo {
+	h.mu.Lock()
+	ws := h.ws[h.active]
+	cap := h.cfg.dailyTokenCap
+	price := h.cfg.pricePerMTok
+	if price == 0 && h.cfg.Model != "" {
+		for _, m := range h.cfg.modelProfiles {
+			if m.BaseURL == h.cfg.BaseURL && m.Model == h.cfg.Model && m.PricePerMTok > 0 {
+				price = m.PricePerMTok
+			}
+		}
+	}
+	h.mu.Unlock()
+	info := ipc.SpendInfo{Cap: cap, PriceMTok: price}
+	if ws != nil {
+		info.Tokens = ws.spend.Today()
+	}
+	if price > 0 {
+		info.CostUSD = float64(info.Tokens) / 1e6 * price
+	}
+	return info
 }
 
 // modelProfilesSnapshot renders the saved model presets with Active
