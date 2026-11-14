@@ -59,6 +59,29 @@ func TestGUIActivityModel(t *testing.T) {
 	}
 }
 
+func TestGUIReplayUsesActivityCollapse(t *testing.T) {
+	// field report: session REPLAY (auto-resume of a worker's session) still
+	// dumped every tool result as its own full row — renderSnapshot never
+	// got the activity-collapse grammar
+	for _, want := range []string{"⚙ tool activity", "repAdd(m)", "m.toolName"} {
+		if !strings.Contains(indexHTML, want) {
+			t.Errorf("replay collapse missing %s", want)
+		}
+	}
+	// the old replay row for tool messages must be gone
+	if strings.Contains(indexHTML, "? '     omni' : '    tool'") {
+		t.Error("renderSnapshot still renders tool messages as plain rows")
+	}
+	// the mid-turn burst close must properly finalize (the broken
+	// `v.act.open = false` left the block stuck in its working animation)
+	if strings.Contains(indexHTML, "v.act.open = false") {
+		t.Error("stream() uses the broken open-flag pattern — use finalizeActivity")
+	}
+	if !strings.Contains(indexHTML, "finalizeActivity(v, '')") {
+		t.Error("stream() must finalize the activity block when assistant text starts")
+	}
+}
+
 func TestGUIComposerToolbar(t *testing.T) {
 	// the model dropdown must ALWAYS be populated with the current model —
 	// hiding it when no profiles exist made the model look unconfigured

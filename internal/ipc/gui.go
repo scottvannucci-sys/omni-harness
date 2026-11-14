@@ -516,7 +516,7 @@ function row(prefix, text, cls, sid) {
 function stream(text, sid) {
   if (sid === undefined) sid = activeSid;
   const v = viewOf(sid);
-  if (v.act) { v.act.open = false; } // assistant text ends a tool burst
+  if (v.act) { finalizeActivity(v, ''); } // assistant text ends the tool burst (properly removes the working state)
   if (!v.streamEl) {
     const d = document.createElement('div'); d.className = 'row ai';
     const p = document.createElement('span'); p.className = 'pref'; p.textContent = '     omni ';
@@ -716,13 +716,43 @@ async function boot() {
 }
 
 function renderSnapshot(snap, sid) {
+  // replay uses the SAME activity-collapse grammar as live turns: tool
+  // messages fold into collapsible blocks instead of dumping every result
+  // as its own row (polish-3 follow-up — replay kept the old noise, found
+  // in the field when auto-resume reopened a worker's session)
   const msgs = (snap && snap.messages) || [];
+  let rep = null; // current replay activity block
+  const repAdd = m => {
+    if (!rep) {
+      const det = document.createElement('details'); det.className = 'act';
+      const sum = document.createElement('summary'); sum.textContent = '⚙ tool activity';
+      const body = document.createElement('div'); body.className = 'actbody';
+      det.appendChild(sum); det.appendChild(body);
+      viewOf(sid).el.appendChild(det);
+      rep = {det, sum, body, count: 0};
+    }
+    rep.count++;
+    rep.sum.textContent = '⚙ ' + rep.count + ' tool call' + (rep.count === 1 ? '' : 's');
+    const l = document.createElement('div');
+    const bad = /^Error:/.test(m.content || '');
+    l.className = bad ? 'bad' : 'ok';
+    l.textContent = (bad ? '✗ ' : '✓ ') + (m.toolName || 'tool') + ' · ' + firstLine(m.content || '');
+    rep.body.appendChild(l);
+  };
   for (const m of msgs) {
     if (!m.content) continue;
-    const prefix = m.summary ? ' summary' : (m.role === 'user' ? '    you' : (m.role === 'assistant' ? '     omni' : '    tool'));
-    row(prefix, m.content.length > 2000 ? m.content.slice(0, 2000) + ' …' : m.content, m.summary ? 'dim' : '', sid);
+    if (m.role === 'tool') { repAdd(m); continue; }
+    rep = null; // user/assistant text closes the tool block
+    if (m.summary) {
+      row(' summary', m.content.length > 2000 ? m.content.slice(0, 2000) + ' …' : m.content, 'dim', sid);
+      closeStream(sid);
+      continue;
+    }
+    if (m.role === 'user') row('    you', m.content, '', sid);
+    else row('     omni', m.content.length > 2000 ? m.content.slice(0, 2000) + ' …' : m.content, '', sid);
     closeStream(sid);
   }
+  closeStream(sid);
 }
 
 async function switchSession(id) {
