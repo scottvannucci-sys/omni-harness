@@ -11,6 +11,7 @@ import (
 
 	"omni-harness/internal/board"
 	hcontext "omni-harness/internal/context"
+	"omni-harness/internal/obs"
 	"omni-harness/internal/provider"
 	"omni-harness/internal/session"
 	"omni-harness/internal/tools"
@@ -102,6 +103,9 @@ type Engine struct {
 	// async pre-compaction (v1.1); see precompact.go
 	pc preCompactState
 
+	// structured event log (v1.1 production round; nil = disabled)
+	events *obs.Logger
+
 	// always-on instructions (omni.md / user instructions.md, v1.1)
 	instructions string
 }
@@ -117,6 +121,19 @@ func boardSummary(workDir string) string {
 		return ""
 	}
 	return b.Summary()
+}
+
+// SetEventLog installs the structured event logger (nil disables).
+func (e *Engine) SetEventLog(l *obs.Logger) { e.events = l }
+
+// Events returns the logger for callers outside the engine (nil-safe).
+func (e *Engine) Events() *obs.Logger { return e.events }
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // SetSkillStore enables skills: the catalog joins the system prompt and a
@@ -136,6 +153,51 @@ func (e *Engine) Run(ctx stdctx.Context, sess *session.Session, userText string)
 // run concurrent turns, each with its own listener (engine.L is just the
 // default). The listener is turn-local: never mutate e.L mid-run.
 func (e *Engine) RunWithListener(l Listener, ctx stdctx.Context, sess *session.Session, userText string) error {
+	return e.RunTurn(TurnOpts{}, l, ctx, sess, userText)
+}
+
+// TurnOpts overrides per-turn defaults (zero fields = engine defaults):
+// workers run with their own provider and budgets without touching the
+// workspace engine's shared configuration.
+type TurnOpts struct {
+	Provider      provider.Provider // nil = engine provider
+	MaxSteps      int               // 0 = Cfg.MaxSteps
+	MaxTurnTokens int               // 0 = Cfg.MaxTurnTokens
+}
+
+// RunTurn is the full turn loop with per-turn overrides and event logging.
+func (e *Engine) RunTurn(opts TurnOpts, l Listener, ctx stdctx.Context, sess *session.Session, userText string) error {
+	p := opts.Provider
+	if p == nil {
+		p = e.Provider
+	}
+	maxSteps := opts.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = e.Cfg.MaxSteps
+	}
+	maxTurnTokens := opts.MaxTurnTokens
+	if maxTurnTokens <= 0 {
+		maxTurnTokens = e.Cfg.MaxTurnTokens
+	}
+	e.events.TurnStart(sess.ID, userText)
+	start := time.Now()
+	err := e.runTurn(p, maxSteps, maxTurnTokens, l, ctx, sess, userText)
+	reason := "done"
+	switch {
+	case errors.Is(err, ErrInterrupted):
+		reason = "interrupted"
+	case errors.Is(err, ErrMaxSteps):
+		reason = "max_steps"
+	case errors.Is(err, ErrTurnBudget):
+		reason = "budget"
+	case err != nil:
+		reason = "error"
+	}
+	e.events.TurnEnd(sess.ID, reason, time.Since(start).Milliseconds(), sess.TotalIn, sess.TotalOut)
+	return err
+}
+
+func (e *Engine) runTurn(p provider.Provider, maxSteps, maxTurnTokens int, l Listener, ctx stdctx.Context, sess *session.Session, userText string) error {
 	e.Cfg.defaults()
 
 	if err := sess.Append(provider.Message{Role: provider.RoleUser, Content: userText}); err != nil {
@@ -155,10 +217,10 @@ func (e *Engine) RunWithListener(l Listener, ctx stdctx.Context, sess *session.S
 	}
 	turnOut := 0
 
-	for step := 0; step < e.Cfg.MaxSteps; step++ {
+	for step := 0; step < maxSteps; step++ {
 		// per-turn output budget: check BEFORE the next model call (v1.1)
-		if e.Cfg.MaxTurnTokens > 0 && turnOut >= e.Cfg.MaxTurnTokens {
-			return fmt.Errorf("%w: %d of %d tokens used", ErrTurnBudget, turnOut, e.Cfg.MaxTurnTokens)
+		if maxTurnTokens > 0 && turnOut >= maxTurnTokens {
+			return fmt.Errorf("%w: %d of %d tokens used", ErrTurnBudget, turnOut, maxTurnTokens)
 		}
 		kept, cerr := e.compactHistory(ctx, l, sess, system, toolNames)
 		if cerr != nil {
@@ -167,7 +229,7 @@ func (e *Engine) RunWithListener(l Listener, ctx stdctx.Context, sess *session.S
 		msgs := hcontext.Assemble(system, kept)
 
 		stepStart := time.Now()
-		stream, err := e.Provider.Stream(ctx, msgs, toolNames)
+		stream, err := p.Stream(ctx, msgs, toolNames)
 		if err != nil {
 			return err // adapter errors are already in the guidance register
 		}
@@ -309,6 +371,7 @@ func (e *Engine) execCall(ctx stdctx.Context, l Listener, sess *session.Session,
 	if l != nil {
 		l.ToolResult(call, out, dur)
 	}
+	e.events.ToolCall(sess.ID, call.Name, dur, errString(err))
 
 	meta := &provider.Meta{At: time.Now(), DurationMS: dur, Truncated: truncated}
 	return sess.Append(provider.Message{

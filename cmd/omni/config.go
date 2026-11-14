@@ -33,8 +33,10 @@ type fileConfig struct {
 		ShowReasoning bool `json:"show_reasoning"`
 	} `json:"ui"`
 	Agents struct {
-		MaxWorkers int  `json:"max_workers"` // concurrent board workers (v1.1)
-		AutoPickup bool `json:"auto_pickup"` // workers claim new todo cards automatically (v1.1)
+		MaxWorkers          int  `json:"max_workers"`            // concurrent board workers (v1.1)
+		AutoPickup          bool `json:"auto_pickup"`            // workers claim new todo cards automatically (v1.1)
+		WorkerMaxTurnTokens int  `json:"worker_max_turn_tokens"` // per-worker output budget (0 = engine default)
+		WorkerMaxSteps      int  `json:"worker_max_steps"`       // per-worker step cap (0 = engine default)
 	} `json:"agents"`
 	Safety struct {
 		CommandDenyPatterns  []string `json:"command_deny_patterns"`
@@ -85,6 +87,8 @@ type cfg struct {
 	subagents             bool // task tool enabled (v0.6); default true
 	maxWorkers            int  // concurrent board workers (v1.1); default 3
 	autoPickup            bool // workers auto-claim new todo cards (v1.1); default false
+	workerMaxTurnTokens   int  // per-worker output budget (v1.1); default 20000
+	workerMaxSteps        int  // per-worker step cap (v1.1); default 20
 	maxTurnTokens         int  // per-turn output budget (0 = unlimited)
 	mcpServers            map[string]mcpServerConfig
 	projects              map[string]string       // named workspaces (v1.1)
@@ -133,10 +137,15 @@ func loadConfig() cfg {
 		sandbox:              true,
 		sandboxMemMB:         2048,
 		maxWorkers:           3,
+		workerMaxTurnTokens:  20000,
+		workerMaxSteps:       20,
 	}
 
 	if path, err := configFilePathFn(); err == nil {
 		if data, err := os.ReadFile(path); err == nil {
+			var raw map[string]json.RawMessage
+			_ = json.Unmarshal(data, &raw) // best-effort; unknown-section warning
+			warnUnknownSections(raw)
 			var fc fileConfig
 			if err := json.Unmarshal(data, &fc); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: ignoring malformed %s: %v\n", path, err)
@@ -221,6 +230,12 @@ func loadConfig() cfg {
 				}
 				if fc.Agents.AutoPickup {
 					c.autoPickup = true
+				}
+				if fc.Agents.WorkerMaxTurnTokens > 0 {
+					c.workerMaxTurnTokens = fc.Agents.WorkerMaxTurnTokens
+				}
+				if fc.Agents.WorkerMaxSteps > 0 {
+					c.workerMaxSteps = fc.Agents.WorkerMaxSteps
 				}
 				if v := strings.TrimSpace(fc.SessionsDir); v != "" {
 					c.sessionsDir = v

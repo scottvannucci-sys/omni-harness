@@ -120,11 +120,16 @@ func doctorCmd(args []string) error {
 	} else {
 		fmt.Println("· process sandbox            disabled — spawned processes are unbounded (not recommended)")
 	}
-	pickup := "off — spawn workers with ▶ worker or agent.start"
+	pickup := "off - spawn workers with the board pane or agent.start"
 	if c.autoPickup {
-		pickup = "ON — workers claim new todo cards automatically"
+		pickup = "ON - workers claim new todo cards automatically"
 	}
-	check("board workers", fmt.Sprintf("max %d concurrent · auto-pickup: %s", c.maxWorkers, pickup), true, "configure agents.max_workers / agents.auto_pickup")
+	check("board workers", fmt.Sprintf("max %d concurrent - auto-pickup: %s", c.maxWorkers, pickup), true, "configure agents.max_workers / agents.auto_pickup")
+	if ev := os.Getenv("OMNI_EVENTS"); ev == "0" {
+		fmt.Println("* event log                 disabled (OMNI_EVENTS=0)")
+	} else {
+		check("event log", ".omni/events.jsonl (turns, tools, workers, dispatch; rotates at 5MB)", true, "disable with OMNI_EVENTS=0")
+	}
 	// MCP servers configured: executable check + LIVE handshake probe
 	if len(c.mcpServers) == 0 {
 		fmt.Println("· mcp servers                none configured (optional — see docs/specs/mcp.md)")

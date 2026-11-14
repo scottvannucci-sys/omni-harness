@@ -49,6 +49,7 @@ type serveHandler struct {
 	sid2ws      map[string]string   // session id → workspace name (routing)
 	workers     int                 // running board workers (capped)
 	dispatching bool                // auto-pickup dispatch in progress
+	listeners   []net.Listener      // open listeners (closed on shutdown)
 
 	emitters []ipc.Emitter // every attached connection sees every stream
 }
@@ -623,6 +624,67 @@ func (h *serveHandler) UIToolsInfo() ipc.UIToolsPayload {
 	return payload
 }
 
+// Drain waits up to max for running turns to finish (interrupting whatever
+// remains), then closes every open session. Used by graceful shutdown.
+func (h *serveHandler) Drain(max time.Duration) {
+	deadline := time.Now().Add(max)
+	for {
+		h.mu.Lock()
+		running := 0
+		for _, ws := range h.ws {
+			for _, st := range ws.open {
+				if st.activeRunning {
+					running++
+				}
+			}
+		}
+		h.mu.Unlock()
+		if running == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	// interrupt whatever is still running, then close all sessions
+	h.Interrupt()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, ws := range h.ws {
+		for _, st := range ws.open {
+			if st.sess != nil {
+				st.sess.Close()
+			}
+		}
+		ws.open = map[string]*serveSession{}
+	}
+	h.sid2ws = map[string]string{}
+}
+
+// trackListener records a listener for shutdown (and untracks on close).
+func (h *serveHandler) trackListener(ln net.Listener) net.Listener {
+	h.mu.Lock()
+	h.listeners = append(h.listeners, ln)
+	h.mu.Unlock()
+	return &trackedListener{Listener: ln, h: h}
+}
+
+type trackedListener struct {
+	net.Listener
+	h *serveHandler
+}
+
+func (t *trackedListener) Close() error {
+	err := t.Listener.Close()
+	t.h.mu.Lock()
+	for i, x := range t.h.listeners {
+		if x == t {
+			t.h.listeners = append(t.h.listeners[:i], t.h.listeners[i+1:]...)
+			break
+		}
+	}
+	t.h.mu.Unlock()
+	return err
+}
+
 // ---- kanban board + workers (v1.1 multi-agent, docs/specs/board.md) ----
 
 // activeBoard loads the active workspace's board.
@@ -726,6 +788,36 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 		}
 	}
 
+	// per-card model directive: a note "model:<profile>" runs the worker on
+	// that saved model profile (fallback: the workspace default, with a
+	// warning in the worker prompt). Profile data never leaves the config.
+	workerModel := ""
+	modelWarning := ""
+	h.mu.Lock()
+	for _, n := range card.Notes {
+		if strings.HasPrefix(strings.TrimSpace(n), "model:") {
+			name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(n), "model:"))
+			if m, ok := h.cfg.modelProfiles[name]; ok {
+				workerModel = name
+				h.cfg.Backend, h.cfg.BaseURL, h.cfg.Model, h.cfg.APIKey = m.Backend, m.BaseURL, m.Model, m.APIKey
+			} else {
+				modelWarning = name
+			}
+		}
+	}
+	nc := h.cfg
+	workerSteps := h.cfg.workerMaxSteps
+	workerTokens := h.cfg.workerMaxTurnTokens
+	h.mu.Unlock()
+	opts := engine.TurnOpts{MaxSteps: workerSteps, MaxTurnTokens: workerTokens}
+	if workerModel != "" {
+		opts.Provider = newProvider(nc)
+	}
+	if modelWarning != "" {
+		modelWarning = "\n\nWARNING: this card requested model profile " + modelWarning +
+			", which is not configured — running on the workspace default model instead."
+	}
+
 	s, err := session.Create(ws.sessionsDir)
 	if err != nil {
 		_ = b.Release(cardID)
@@ -743,12 +835,12 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 		notes = "\nCard notes:\n  - " + strings.Join(card.Notes, "\n  - ")
 	}
 	prompt := fmt.Sprintf(
-		"You are worker %s on the kanban board. Your card:\n\n%s [%s] %s%s\n\n"+
+		"You are worker %s on the kanban board. Your card:\n\n%s [%s] %s%s%s\n\n"+
 			"Do the work in this workspace with your normal tools. When the work is done, "+
 			"move the card with board_move {\"id\":%q,\"column\":\"review\"} and add a board_note "+
 			"summarizing what you did (files changed, how to verify). If you cannot finish, "+
 			"say why in a board_note and move the card back to todo instead.",
-		workerName, card.ID, card.Column, card.Title, notes, card.ID)
+		workerName, card.ID, card.Column, card.Title, notes, modelWarning, card.ID)
 
 	ctx, cancel := stdctx.WithCancel(stdctx.Background())
 	h.mu.Lock()
@@ -758,8 +850,9 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 
 	// worker turn: detached (returns immediately); notifications stream via
 	// the session-tagged broadcast, the board refreshes on card changes
+	ws.engine.Events().Worker(cardID, s.ID, workerName, "spawned")
 	go func() {
-		runErr := ws.engine.RunWithListener(serveListener{h: h, sid: s.ID}, ctx, s, prompt)
+		runErr := ws.engine.RunTurn(opts, serveListener{h: h, sid: s.ID}, ctx, s, prompt)
 		h.mu.Lock()
 		if st := ws.open[s.ID]; st != nil {
 			st.activeRunning = false
@@ -785,6 +878,7 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 			// so a repeatedly failing card never auto-retry-loops
 			_ = b.Release(cardID)
 		}
+		ws.engine.Events().Worker(cardID, s.ID, workerName, "ended:"+outcome.Reason)
 		h.emitTurn(s.ID, ipc.NotifyTurnComplete, outcome)
 		h.notifyBoardChanged()
 		h.maybeDispatch() // a freed slot may let the next card start
@@ -824,8 +918,10 @@ func (h *serveHandler) maybeDispatch() {
 			continue // backlog waits for a human; claimed cards are busy
 		}
 		if _, rpcErr := h.startWorker(c.ID); rpcErr != nil {
+			ws.engine.Events().Dispatch(c.ID, false, "spawn failed: "+rpcErr.Message)
 			return // cap hit or claim race: this round is done
 		}
+		ws.engine.Events().Dispatch(c.ID, true, "auto-pickup")
 	}
 }
 
@@ -999,13 +1095,23 @@ func unauthorized(w http.ResponseWriter) {
 
 func serveCmd(args []string) error {
 	c := loadConfig()
+	if err := validateConfig(&c); err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	socket := fs.String("socket", "", "listen on a Unix-domain socket (unix) instead of stdio")
 	tcpAddr := fs.String("tcp", "", "listen on a TCP address, e.g. 127.0.0.1:8421 (the Windows-viable local transport)")
 	httpAddr := fs.String("http", "", "serve the web GUI + HTTP transport, e.g. 127.0.0.1:8460 (POST /rpc + SSE /events)")
 	model := fs.String("model", "", "override the model id")
+	pidfile := fs.String("pidfile", "", "write the process id to this file (service managers use it)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *pidfile != "" {
+		if err := os.WriteFile(*pidfile, []byte(fmt.Sprintf("%d", os.Getpid())), 0o644); err != nil {
+			return fmt.Errorf("could not write the pidfile: %v", err)
+		}
+		defer os.Remove(*pidfile)
 	}
 	if *model != "" {
 		c.Model = *model
@@ -1038,8 +1144,29 @@ func serveCmd(args []string) error {
 			h.maybeDispatch()
 		}()
 	}
+	// graceful shutdown: the first SIGINT starts the drain (wait up to 10s
+	// for running turns, then close sessions), a second forces immediate exit
 	ctx, stop := signal.NotifyContext(stdctx.Background(), os.Interrupt)
 	defer stop()
+	second := make(chan os.Signal, 1)
+	signal.Notify(second, os.Interrupt)
+	defer signal.Stop(second)
+	go func() {
+		<-second
+		fmt.Fprintln(os.Stderr, "\nomni serve: second interrupt — exiting immediately")
+		os.Exit(130)
+	}()
+	go func() {
+		<-ctx.Done()
+		fmt.Fprintln(os.Stderr, "\nomni serve: shutting down — waiting for running turns (up to 10s; Ctrl-C again to force)")
+		h.Drain(10 * time.Second)
+		// closing the listeners unblocks Serve below
+		h.mu.Lock()
+		for _, l := range h.listeners {
+			l.Close()
+		}
+		h.mu.Unlock()
+	}()
 
 	if *socket == "" && *tcpAddr == "" && *httpAddr == "" {
 		fmt.Fprintln(os.Stderr, "omni serve: speaking the omni JSON-RPC protocol on stdio (model "+m+")")

@@ -5,6 +5,18 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Production-readiness round** — `omni serve` shuts down **gracefully**
+  (first Ctrl-C drains running turns up to 10s, second forces; sessions
+  closed; `--pidfile` for service managers); a **structured event log** at
+  `<workspace>/.omni/events.jsonl` (turns, tool calls, workers, dispatch;
+  rotates at 5 MB; `OMNI_EVENTS=0` disables); **config validation** with
+  precise errors at startup and via `omni config check` (unknown top-level
+  sections warn, not dropped); **worker quality**: per-card model
+  directives (`model:<profile>` note → worker runs on that saved profile,
+  graceful fallback with a warning if unconfigured) and worker budgets
+  (`agents.worker_max_turn_tokens` default 20000, `worker_max_steps`
+  default 20); **release engineering**: `scripts/release.ps1` builds
+  stamped binaries + SHA256SUMS, RELEASE-NOTES-v1.1.md.
 - **Kanban board + worker agents (multi-agent)** — every workspace has a
   file-backed board (`<workspace>/.omni/board.json`; backlog → todo →
   in-progress → review → done). The model reads and updates it with

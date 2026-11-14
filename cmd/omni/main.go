@@ -18,6 +18,7 @@ import (
 
 	"omni-harness/internal/engine"
 	"omni-harness/internal/mcp"
+	"omni-harness/internal/obs"
 	"omni-harness/internal/provider"
 	"omni-harness/internal/session"
 	"omni-harness/internal/tools"
@@ -50,6 +51,8 @@ func main() {
 		err = versionCmd(os.Args[2:])
 	case "models":
 		err = modelsCmd(os.Args[2:])
+	case "config":
+		err = configCmd(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -239,6 +242,10 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 		fmt.Fprintf(os.Stderr, "▸ mcp %s: %d tool(s)%s: %s\n", name, len(names), samplingSuffix(sc.Sampling), strings.Join(names, ", "))
 	}
 	eng.SetContextWindow(discoverContextWindow(c), c.reserveOutput)
+	// structured event log (v1.1 production round): .omni/events.jsonl,
+	// OMNI_EVENTS=0 disables
+	eng.SetEventLog(obs.New(filepath.Join(workDir, ".omni", "events.jsonl"),
+		os.Getenv("OMNI_EVENTS") == "0"))
 	eng.SetSummarizer(engine.NewRawSummarizer(c.OpenAIConfig))
 	// skills: workspace skills/ shadows user-level ~/.omni-harness/skills
 	// (catalog joins the prompt AND load_skill joins the registry — a catalog
