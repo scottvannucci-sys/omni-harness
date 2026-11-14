@@ -44,17 +44,33 @@ func TestRenderIndexWithoutCapabilityDefaults(t *testing.T) {
 }
 
 func TestGUIShellMarkup(t *testing.T) {
-	for _, want := range []string{`id="side"`, `id="openList"`, `id="recentList"`, `id="toolsList"`, `id="mcpList"`, `class="meterwrap"`, `mdToHtml`, `id="modalWrap"`, `gearBtn`, `gearTop`, `id="sideScroll"`, `paneGeneral`, `settings.get`, `row.you`, `row.ai`, `omni v`, `id="modelSel"`, `settings.useModelProfile`, `settings.addModelProfile`} {
+	for _, want := range []string{
+		`id="side"`, `id="openList"`, `id="recentList"`, `id="projList"`,
+		`id="modalWrap"`, `gearTop`, `id="sideScroll"`,
+		`paneGeneral`, `paneTools`, `paneMCP`, `paneSafety`,
+		`settings.get`, `row.you`, `row.ai`, `omni v`,
+		`id="modelSel"`, `settings.useModelProfile`, `settings.addModelProfile`,
+		`toolSearch`, `mdcopy`, `mdlang`, `textarea id="in"`, `shift+enter`,
+		`spendChip`, `id="spendFoot"`, `reviewBadge`, `id="boardPane"`,
+		`function toast`, `bcard b-`,
+	} {
 		if !strings.Contains(indexHTML, want) {
 			t.Errorf("GUI shell missing %s", want)
 		}
 	}
-	// regression (found in the field): boot() must never write textContent
-	// to #sideFoot — that wipes the gear button inside it
-	if strings.Contains(indexHTML, "sideFoot.textContent") {
-		t.Error("boot() writes sideFoot.textContent — this erases the gear button at page load")
+	// the sidebar must NOT carry the dead tools/mcp lists anymore (they live
+	// in the settings modal; DECISIONS #36)
+	for _, gone := range []string{`id="toolsList"`, `id="mcpList"`, `class="toolscroll"`} {
+		if strings.Contains(indexHTML, gone) {
+			t.Errorf("sidebar still contains %s — move it to the settings modal", gone)
+		}
 	}
-	if !strings.Contains(indexHTML, "footText.textContent") {
-		t.Error("version must be written into #footText, not #sideFoot")
+	// regression (found in the field): boot() must never write textContent
+	// to the footer container — that wipes any buttons inside it
+	if strings.Contains(indexHTML, "sideFoot.textContent") {
+		t.Error("boot() writes footer textContent — this erases footer children at page load")
+	}
+	if !strings.Contains(indexHTML, "footText.innerHTML") {
+		t.Error("version must be written into #footText")
 	}
 }

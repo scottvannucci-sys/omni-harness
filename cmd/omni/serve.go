@@ -613,7 +613,7 @@ func (h *serveHandler) UIToolsInfo() ipc.UIToolsPayload {
 		if ok && tools.PermissionFor(tool) == tools.PermReadOnly {
 			perm = "readonly"
 		}
-		entry := ipc.UITool{Name: def.Name, Description: oneLine(def.Description), Perm: perm}
+		entry := ipc.UITool{Name: def.Name, Description: def.Description, Perm: perm}
 		if mcpTool, ok := tool.(tools.MCPTool); ok {
 			entry.Server = mcpTool.Server
 			entry.Perm = "mcp"
@@ -1114,10 +1114,12 @@ func loadOrCreateToken() (string, error) {
 	}
 	token := hex.EncodeToString(raw)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", err
+		// ephemeral fallback: restricted environment (unwritable home) —
+		// serve stays usable, the token just won't survive a restart
+		return token, nil
 	}
 	if err := os.WriteFile(path, []byte(token), 0o600); err != nil {
-		return "", err
+		return token, nil // same ephemeral fallback
 	}
 	return token, nil
 }

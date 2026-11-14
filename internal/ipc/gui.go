@@ -1,11 +1,13 @@
 package ipc
 
-// Embedded web GUI (served by `omni serve --http`): a modern app shell —
-// left sidebar (sessions, recent, tools, MCP servers), centered chat
-// column with a slim topbar and rounded composer. Everything is a single
-// hand-rolled HTML/CSS/JS page embedded in the binary: no assets on disk,
-// no dependencies, no build step (DECISIONS #29). The __OMNI_TOOLS_JSON__
-// placeholder is replaced at serve time with the tool/MCP catalog.
+// Embedded web GUI (served by `omni serve --http`): production-grade app
+// shell. Sidebar is focused on navigation (projects, sessions, recent);
+// tools and MCP servers live in the settings modal where they are
+// actionable; chat is bubble-styled; the composer is multiline. Everything
+// remains one hand-rolled HTML/CSS/JS page embedded in the binary: no
+// assets on disk, no dependencies, no build step (DECISIONS #36). The
+// __OMNI_TOOLS_JSON__ placeholder is replaced at serve time with the
+// tool/MCP catalog.
 
 const indexHTML = `<!doctype html>
 <html>
@@ -14,160 +16,210 @@ const indexHTML = `<!doctype html>
 <title>omni</title>
 <style>
   :root {
-    --bg:#131316; --side:#191920; --panel:#202028; --line:#2a2a33;
-    --text:#e9e9ec; --dim:#9b9ba6; --accent:#7c8cff; --accent2:#5a6bd8;
+    --bg:#111114; --side:#17171b; --panel:#1f1f25; --panel2:#26262d;
+    --line:#2b2b33; --line2:#363640;
+    --text:#eaeaee; --dim:#97979f; --faint:#6a6a73;
+    --accent:#7c8cff; --accent2:#5a6bd8; --accent-soft:rgba(124,140,255,.10);
     --ok:#58d38c; --warn:#e8b45a; --err:#e86a6a; --radius:10px;
   }
   * { box-sizing:border-box; }
   html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
-    font:14px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif; }
+    font:14px/1.55 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif; }
+  ::-webkit-scrollbar { width:10px; height:10px; }
+  ::-webkit-scrollbar-thumb { background:var(--panel2); border-radius:6px; border:2px solid var(--bg); }
+  ::-webkit-scrollbar-thumb:hover { background:var(--line2); }
   #app { display:flex; height:100vh; }
 
   /* ── sidebar ── */
-  #side { width:252px; min-width:252px; background:var(--side); border-right:1px solid var(--line);
+  #side { width:248px; min-width:248px; background:var(--side); border-right:1px solid var(--line);
     display:flex; flex-direction:column; overflow:hidden; }
   #sideScroll { flex:1; overflow-y:auto; min-height:0; }
-  #gearTop { color:var(--accent); margin-top:2px; }
-  .brand { display:flex; align-items:center; gap:8px; padding:14px 14px 10px; font-weight:600; font-size:15px; }
-  .brand .dot { width:10px; height:10px; border-radius:50%; background:var(--accent);
-    box-shadow:0 0 8px var(--accent); }
+  .brand { display:flex; align-items:center; gap:9px; padding:16px 16px 12px; font-weight:650; font-size:15px;
+    letter-spacing:.01em; }
+  .brand .dot { width:9px; height:9px; border-radius:50%; background:var(--accent);
+    box-shadow:0 0 10px var(--accent); flex:none; }
   .chip { margin-left:auto; font-size:11px; color:var(--dim); background:var(--panel);
-    border:1px solid var(--line); border-radius:20px; padding:1px 8px; max-width:120px;
+    border:1px solid var(--line); border-radius:20px; padding:2px 9px; max-width:118px;
     overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .sect { padding:12px 14px 4px; font-size:10px; letter-spacing:.12em; text-transform:uppercase;
-    color:var(--dim); }
-  .sideitem { display:block; width:calc(100% - 16px); margin:1px 8px; padding:5px 10px; text-align:left;
+  .sect { padding:14px 16px 4px; font-size:10px; letter-spacing:.14em; text-transform:uppercase;
+    color:var(--faint); }
+  .sideitem { display:flex; align-items:center; width:calc(100% - 16px); margin:1px 8px; padding:6px 11px;
     background:none; border:none; border-radius:8px; color:var(--text); font:inherit; font-size:13px;
-    cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+    transition:background .12s, color .12s; }
   .sideitem:hover { background:var(--panel); }
-  .sideitem.active { background:var(--panel); color:var(--accent); }
-  .sideitem .sub { color:var(--dim); font-size:11px; margin-left:6px; }
-  .sidebtn { display:block; width:calc(100% - 16px); margin:4px 8px; padding:6px 10px; text-align:left;
-    background:none; border:1px dashed var(--line); border-radius:8px; color:var(--dim);
-    font:inherit; font-size:13px; cursor:pointer; }
+  .sideitem.active { background:var(--panel); color:var(--accent); box-shadow:inset 2px 0 0 var(--accent); }
+  .sideitem .sub { color:var(--faint); font-size:11px; margin-left:7px; overflow:hidden;
+    text-overflow:ellipsis; }
+  .sideitem #reviewBadge { margin-left:auto; }
+  .sidebtn { display:block; width:calc(100% - 16px); margin:5px 8px; padding:6px 11px; text-align:left;
+    background:none; border:1px dashed var(--line2); border-radius:8px; color:var(--dim);
+    font:inherit; font-size:13px; cursor:pointer; transition:color .12s, border-color .12s; }
   .sidebtn:hover { color:var(--accent); border-color:var(--accent); }
-  .toolrow { display:flex; align-items:center; gap:6px; padding:2px 14px; font-size:12px; color:var(--text); }
-  .toolrow .tname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .badge { margin-left:auto; flex:none; font-size:10px; border-radius:8px; padding:0 6px;
-    border:1px solid var(--line); color:var(--dim); }
-  .badge.r { color:var(--ok); border-color:#2e5c42; }
-  .badge.m { color:var(--accent); border-color:#3d4a8c; }
-  .toolscroll { max-height:180px; overflow-y:auto; }
-  .foot { margin-top:auto; padding:10px 14px; font-size:11px; color:var(--dim);
-    border-top:1px solid var(--line); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  details.recentblock { margin-top:2px; }
+  details.recentblock summary { list-style:none; cursor:pointer; }
+  details.recentblock summary::-webkit-details-marker { display:none; }
+  .foot { padding:10px 14px; font-size:11px; color:var(--faint); border-top:1px solid var(--line);
+    line-height:1.6; flex:none; }
+  .foot b { color:var(--dim); font-weight:600; }
+  #gearTop { color:var(--text); margin:2px 8px 4px; width:calc(100% - 16px); }
+  #gearTop:hover { color:var(--accent); }
 
   /* ── main column ── */
   #main { flex:1; display:flex; flex-direction:column; min-width:0; }
-  #topbar { display:flex; align-items:center; gap:12px; padding:10px 18px;
-    border-bottom:1px solid var(--line); color:var(--dim); font-size:12px; }
-  #hdr { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #modelSel { background:var(--panel); border:1px solid var(--line); border-radius:8px;
-    color:var(--text); font:12px ui-monospace,Consolas,monospace; padding:2px 6px; cursor:pointer;
-    max-width:220px; flex:none; }
+  #topbar { display:flex; align-items:center; gap:10px; padding:9px 16px;
+    border-bottom:1px solid var(--line); font-size:12px; }
+  #hdr { background:var(--panel); border:1px solid var(--line); border-radius:20px;
+    padding:3px 12px; color:var(--dim); max-width:200px; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; flex:none; }
+  .tchip { color:var(--dim); background:var(--panel); border:1px solid var(--line);
+    border-radius:20px; padding:3px 10px; white-space:nowrap; flex:none; }
+  .tchip b { color:var(--text); font-weight:600; }
+  .spacer { flex:1; }
   .viewbtn { background:none; border:1px solid var(--line); border-radius:8px; color:var(--dim);
-    font:inherit; font-size:12px; padding:2px 10px; cursor:pointer; flex:none; }
-  .viewbtn.active { color:var(--accent); border-color:var(--accent); }
-
-  /* ── board pane (kanban, v1.1 multi-agent) ── */
-  #boardPane { display:none; flex:1; overflow-x:auto; padding:14px; gap:10px; }
-  #boardPane.active { display:flex; }
-  #boardPane.hidden ~ #log, body.board-mode #log { display:none; }
-  .bcol { flex:1; min-width:210px; background:var(--panel); border:1px solid var(--line);
-    border-radius:10px; padding:8px; display:flex; flex-direction:column; gap:6px; max-height:100%; }
-  .bcol h4 { margin:0 0 2px; font-size:11px; letter-spacing:.1em; text-transform:uppercase;
-    color:var(--dim); text-align:center; }
-  .bcard { background:var(--side); border:1px solid var(--line); border-radius:8px; padding:7px 9px;
-    font-size:12px; cursor:default; }
-  .bcard .t { word-break:break-word; }
-  .bcard .m { color:var(--dim); font-size:10px; margin-top:3px; display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
-  .bcard .m a { color:var(--accent); cursor:pointer; text-decoration:none; }
-  .bcard .m select { background:var(--side); border:1px solid var(--line); border-radius:6px;
-    color:var(--dim); font:10px ui-monospace,Consolas,monospace; }
-  .bcard .m button { background:none; border:1px solid var(--line); border-radius:6px; color:var(--accent);
-    font:10px inherit; padding:0 6px; cursor:pointer; }
-  .bcard .m button:hover { border-color:var(--accent); }
-  .badd { display:flex; gap:4px; margin-bottom:4px; }
-  .badd input { flex:1; background:var(--side); border:1px solid var(--line); border-radius:6px;
-    color:var(--text); font:12px inherit; padding:4px 7px; outline:none; min-width:0; }
-  .meterwrap { margin-left:auto; width:140px; height:6px; background:var(--panel);
-    border-radius:4px; overflow:hidden; flex:none; }
+    font:inherit; font-size:12px; padding:3px 11px; cursor:pointer; flex:none;
+    transition:color .12s, border-color .12s; }
+  .viewbtn.active { color:var(--accent); border-color:var(--accent); background:var(--accent-soft); }
+  #modelSel { background:var(--panel); border:1px solid var(--line); border-radius:8px;
+    color:var(--text); font:12px ui-monospace,Consolas,monospace; padding:3px 6px; cursor:pointer;
+    max-width:200px; flex:none; }
+  .meterwrap { width:120px; height:5px; background:var(--panel); border-radius:4px;
+    overflow:hidden; flex:none; }
   #meter { display:block; height:100%; width:0; background:var(--accent); border-radius:4px;
     transition:width .4s ease; }
-  #tokrate { flex:none; }
+  #tokrate { color:var(--dim); flex:none; font-variant-numeric:tabular-nums; }
 
-  #log { flex:1; overflow-y:auto; padding:18px 0; }
-  .logview { display:none; max-width:860px; margin:0 auto; padding:0 24px; }
+  #log { flex:1; overflow-y:auto; padding:20px 0 10px; }
+  .logview { display:none; max-width:820px; margin:0 auto; padding:0 26px; }
   .logview.active { display:block; }
-  .row { margin:4px 0; white-space:pre-wrap; word-break:break-word; }
-  .row.you { color:#c9d4ff; background:rgba(124,140,255,.08); border-left:3px solid var(--accent);
-    padding:7px 12px; border-radius:8px; margin:8px 0; }
-  .row.ai { border-left:3px solid #33333e; padding:7px 12px; border-radius:8px; margin:8px 0; }
-  .pref { font-family:ui-monospace,Consolas,monospace; font-size:12px; color:var(--dim); }
+
+  /* ── chat bubbles ── */
+  .row { margin:6px 0; white-space:pre-wrap; word-break:break-word; }
+  .pref { font-family:ui-monospace,Consolas,monospace; font-size:12px; color:var(--faint); }
+  .row.you { background:var(--accent-soft); border:1px solid rgba(124,140,255,.25);
+    border-radius:14px 14px 4px 14px; padding:9px 14px; margin:10px 0 10px 25%;
+    max-width:75%; margin-left:auto; }
+  .row.you .pref { display:none; }
+  .row.ai { border-left:2px solid var(--line2); padding:4px 0 4px 14px; margin:10px 0;
+    max-width:92%; }
+  .row.ai .pref { display:none; }
   .row.ok { color:var(--ok); } .row.warn { color:var(--warn); } .row.err { color:var(--err); }
-  .row.dim { color:var(--dim); font-size:13px; }
-  .mdcode { background:#17171c; border:1px solid var(--line); border-radius:8px; padding:10px 12px;
-    margin:6px 0; overflow-x:auto; white-space:pre; font:13px ui-monospace,Consolas,monospace; }
-  .mdh { font-weight:600; margin:10px 0 2px; }
-  .row ul, .row ol { margin:2px 0; padding-left:22px; }
-  .row code { background:#17171c; border:1px solid var(--line); padding:0 4px; border-radius:4px;
+  .row.dim { color:var(--dim); font-size:12.5px; }
+  .row.dim .pref { color:var(--faint); }
+  .mdcodewrap { position:relative; margin:8px 0; }
+  .mdlang { position:absolute; top:6px; right:8px; font:10px ui-monospace,Consolas,monospace;
+    color:var(--faint); background:var(--panel); border:1px solid var(--line);
+    border-radius:6px; padding:1px 7px; }
+  .mdcopy { position:absolute; top:6px; right:56px; font:10px inherit; color:var(--dim);
+    background:var(--panel); border:1px solid var(--line); border-radius:6px;
+    padding:1px 7px; cursor:pointer; }
+  .mdcopy:hover { color:var(--accent); border-color:var(--accent); }
+  .mdcode { background:#141419; border:1px solid var(--line); border-radius:10px; padding:12px 14px;
+    margin:0; overflow-x:auto; white-space:pre; font:13px ui-monospace,Consolas,monospace; }
+  .mdh { font-weight:650; margin:12px 0 3px; }
+  .row ul, .row ol { margin:3px 0; padding-left:22px; }
+  .row code { background:#141419; border:1px solid var(--line); padding:1px 5px; border-radius:5px;
     font:12px ui-monospace,Consolas,monospace; }
 
-  .banner { display:none; max-width:860px; margin:0 auto 8px; padding:10px 14px;
+  .banner { display:none; max-width:820px; margin:0 auto 8px; padding:11px 14px;
     background:#2a2417; border:1px solid #5c4d22; border-radius:var(--radius); }
   #approvalText { color:var(--warn); }
   .banner button { background:var(--panel); color:var(--text); border:1px solid var(--line);
-    border-radius:8px; font:inherit; font-size:12px; padding:3px 12px; cursor:pointer; margin-left:6px; }
+    border-radius:8px; font:inherit; font-size:12px; padding:3px 12px; cursor:pointer; margin-left:6px;
+    transition:border-color .12s; }
   .banner button:hover { border-color:var(--accent); }
 
-  #f { display:flex; gap:8px; max-width:860px; margin:0 auto; width:calc(100% - 48px); padding-bottom:4px; }
-  #in { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:12px;
-    color:var(--text); font:inherit; padding:11px 14px; outline:none; }
-  #in:focus { border-color:var(--accent); }
+  /* ── composer ── */
+  #f { display:flex; gap:8px; align-items:flex-end; max-width:820px; margin:0 auto;
+    width:calc(100% - 52px); padding-bottom:4px; }
+  #in { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:14px;
+    color:var(--text); font:inherit; font-size:14px; padding:11px 14px; outline:none;
+    resize:none; min-height:44px; max-height:200px; line-height:1.45;
+    transition:border-color .15s; }
+  #in:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
   #send { background:var(--accent2); color:#fff; border:none; border-radius:12px; font:inherit;
-    padding:0 20px; cursor:pointer; }
+    font-size:13px; padding:0 20px; height:44px; cursor:pointer; transition:background .12s; }
   #send:hover { background:var(--accent); }
-  .hint { max-width:860px; margin:0 auto; width:calc(100% - 48px); padding:4px 4px 12px;
-    color:var(--dim); font-size:11px; text-align:center; }
-  .foot { padding:8px 10px 10px 14px; font-size:11px; color:var(--dim);
-    border-top:1px solid var(--line); display:flex; align-items:center; gap:8px; flex:none; }
-  .foot #footText { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
-  #gearBtn { background:none; border:none; color:var(--dim); font-size:15px; cursor:pointer; flex:none; }
-  #gearBtn:hover { color:var(--accent); }
+  .hint { max-width:820px; margin:0 auto; width:calc(100% - 52px); padding:4px 4px 12px;
+    color:var(--faint); font-size:11px; text-align:center; }
+  .hint kbd { background:var(--panel); border:1px solid var(--line); border-radius:4px;
+    padding:0 5px; font:10px ui-monospace,Consolas,monospace; }
+
+  /* ── board pane ── */
+  #boardPane { display:none; flex:1; overflow-x:auto; padding:16px; gap:12px; }
+  #boardPane.active { display:flex; }
+  .bcol { flex:1; min-width:216px; background:var(--panel); border:1px solid var(--line);
+    border-radius:12px; padding:10px; display:flex; flex-direction:column; gap:7px; max-height:100%; }
+  .bcol h4 { margin:0 0 2px; font-size:10px; letter-spacing:.14em; text-transform:uppercase;
+    color:var(--faint); text-align:center; }
+  .bcard { background:var(--side); border:1px solid var(--line); border-left-width:3px;
+    border-radius:9px; padding:8px 10px; font-size:12.5px; transition:transform .12s, border-color .12s; }
+  .bcard:hover { transform:translateY(-1px); border-color:var(--line2); }
+  .bcard.b-backlog { border-left-color:var(--faint); }
+  .bcard.b-todo { border-left-color:var(--warn); }
+  .bcard.b-in-progress { border-left-color:var(--accent); }
+  .bcard.b-review { border-left-color:var(--ok); }
+  .bcard.b-done { border-left-color:var(--line2); opacity:.75; }
+  .bcard .t { word-break:break-word; }
+  .bcard .m { color:var(--dim); font-size:10.5px; margin-top:4px; display:flex; gap:6px;
+    align-items:center; flex-wrap:wrap; }
+  .bcard .m a { color:var(--accent); cursor:pointer; text-decoration:none; }
+  .bcard .m select { background:var(--side); border:1px solid var(--line); border-radius:6px;
+    color:var(--dim); font:10px ui-monospace,Consolas,monospace; }
+  .bcard .m button { background:none; border:1px solid var(--line); border-radius:6px;
+    color:var(--accent); font:10px inherit; padding:1px 6px; cursor:pointer; }
+  .bcard .m button:hover { border-color:var(--accent); }
+  .badd { display:flex; gap:4px; margin-bottom:4px; }
+  .badd input { flex:1; background:var(--side); border:1px solid var(--line); border-radius:7px;
+    color:var(--text); font:12px inherit; padding:5px 8px; outline:none; min-width:0; }
+  .badd input:focus { border-color:var(--accent); }
 
   /* ── settings modal ── */
-  #modalWrap { display:none; position:fixed; inset:0; background:rgba(0,0,0,.55); z-index:50;
-    align-items:center; justify-content:center; }
+  #modalWrap { display:none; position:fixed; inset:0; background:rgba(0,0,0,.6); z-index:50;
+    align-items:center; justify-content:center; backdrop-filter:blur(2px); }
   #modalWrap.open { display:flex; }
-  #modal { width:680px; max-width:calc(100vw - 40px); max-height:calc(100vh - 60px); overflow-y:auto;
-    background:var(--side); border:1px solid var(--line); border-radius:14px; padding:18px 20px; }
-  .mhead { display:flex; align-items:center; margin-bottom:10px; }
+  #modal { width:700px; max-width:calc(100vw - 40px); max-height:calc(100vh - 60px); overflow-y:auto;
+    background:var(--side); border:1px solid var(--line2); border-radius:16px; padding:20px 22px;
+    box-shadow:0 20px 60px rgba(0,0,0,.5); }
+  .mhead { display:flex; align-items:center; margin-bottom:12px; }
   .mhead b { font-size:15px; }
-  .mhead button { margin-left:auto; background:none; border:none; color:var(--dim); font-size:16px; cursor:pointer; }
-  .mtabs { display:flex; gap:4px; margin-bottom:12px; }
+  .mhead button { margin-left:auto; background:none; border:none; color:var(--dim); font-size:16px;
+    cursor:pointer; }
+  .mhead button:hover { color:var(--text); }
+  .mtabs { display:flex; gap:5px; margin-bottom:14px; flex-wrap:wrap; }
   .mtab { background:none; border:1px solid var(--line); border-radius:8px; color:var(--dim);
-    font:inherit; font-size:12px; padding:4px 12px; cursor:pointer; }
-  .mtab.active { color:var(--accent); border-color:var(--accent); }
+    font:inherit; font-size:12px; padding:4px 13px; cursor:pointer; transition:color .12s, border-color .12s; }
+  .mtab.active { color:var(--accent); border-color:var(--accent); background:var(--accent-soft); }
   .mpane { display:none; } .mpane.active { display:block; }
-  .mrow { display:flex; align-items:center; gap:10px; padding:7px 0; border-bottom:1px solid var(--line); font-size:13px; }
+  .mrow { display:flex; align-items:center; gap:10px; padding:8px 0; border-bottom:1px solid var(--line);
+    font-size:13px; }
   .mrow:last-child { border-bottom:none; }
   .mrow .grow { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .mrow .grow.wrap { white-space:normal; }
   .mrow .sub { color:var(--dim); font-size:11px; }
+  .mrow .desc { color:var(--dim); font-size:11.5px; white-space:normal; }
   .mbtn { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px;
-    font:inherit; font-size:12px; padding:4px 12px; cursor:pointer; }
+    font:inherit; font-size:12px; padding:4px 12px; cursor:pointer; flex:none;
+    transition:border-color .12s, color .12s; }
   .mbtn:hover { border-color:var(--accent); }
   .mbtn.danger:hover { border-color:var(--err); color:var(--err); }
   .mbtn.primary { background:var(--accent2); color:#fff; border:none; padding:6px 16px; }
+  .mbtn.primary:hover { background:var(--accent); }
   .minput { background:var(--panel); border:1px solid var(--line); border-radius:8px; color:var(--text);
     font:inherit; font-size:13px; padding:6px 10px; outline:none; }
   .minput:focus { border-color:var(--accent); }
   select.minput { padding:5px 8px; }
-  .mnote { color:var(--dim); font-size:11px; margin-top:8px; min-height:14px; }
+  .mnote { color:var(--dim); font-size:11px; margin-top:10px; min-height:14px; }
   .toggle { appearance:none; width:34px; height:18px; border-radius:10px; background:var(--panel);
     border:1px solid var(--line); position:relative; cursor:pointer; flex:none; }
   .toggle:checked { background:var(--accent2); border-color:var(--accent2); }
   .toggle::after { content:''; position:absolute; top:2px; left:2px; width:12px; height:12px;
     border-radius:50%; background:var(--dim); transition:left .15s; }
   .toggle:checked::after { left:18px; background:#fff; }
+  .badge { font-size:10px; border-radius:8px; padding:1px 7px; border:1px solid var(--line);
+    color:var(--dim); }
+  .badge.m { color:var(--accent); border-color:#3d4a8c; }
+  #toolSearch { width:100%; margin-bottom:8px; }
 </style>
 </head>
 <body>
@@ -176,26 +228,29 @@ const indexHTML = `<!doctype html>
     <div class="brand"><span class="dot"></span>omni<span class="chip" id="modelChip">…</span></div>
     <button id="gearTop" class="sideitem">⚙ settings</button>
     <div id="sideScroll">
-    <div class="sect">projects</div>
-    <div id="projList"></div>
-    <div class="sect">sessions</div>
-    <div id="openList"></div>
-    <button id="newBtn" class="sidebtn">+ new session</button>
-    <div class="sect">recent</div>
-    <div id="recentList"></div>
-    <div class="sect">tools</div>
-    <div id="toolsList" class="toolscroll"></div>
-    <div class="sect">mcp servers</div>
-    <div id="mcpList"></div>
+      <div class="sect">projects</div>
+      <div id="projList"></div>
+      <button id="newBtn" class="sidebtn">+ new session</button>
+      <div class="sect">sessions</div>
+      <div id="openList"></div>
+      <details class="recentblock">
+        <summary class="sect" style="cursor:pointer">recent</summary>
+        <div id="recentList"></div>
+      </details>
     </div>
-    <div class="foot" id="sideFoot"><span id="footText">omni</span><button id="gearBtn" title="settings">⚙</button></div>
+    <div class="foot">
+      <div id="footText">omni</div>
+      <div id="spendFoot"></div>
+    </div>
   </aside>
   <main id="main">
     <div id="topbar">
-      <span id="hdr">omni — connecting…</span>
-      <select id="modelSel" title="switch model (saved presets)"></select>
+      <span id="hdr">connecting…</span>
+      <span class="spacer"></span>
+      <span class="tchip" id="spendChip" title="tokens used today in this workspace"></span>
       <button id="viewBoard" class="viewbtn" title="kanban board">board</button>
       <button id="viewChat" class="viewbtn active" title="chat">chat</button>
+      <select id="modelSel" title="switch model (saved presets)"></select>
       <span class="meterwrap"><span id="meter"></span></span>
       <span id="tokrate"></span>
     </div>
@@ -207,19 +262,24 @@ const indexHTML = `<!doctype html>
       <button onclick="respond('allow_session', banner.dataset.sid)">session</button>
       <button onclick="respond('deny', banner.dataset.sid)">deny</button>
     </div>
-    <form id="f"><input id="in" autocomplete="off" placeholder="Type a task, Enter to run"><button id="send">run</button></form>
-    <div class="hint">enter to run · ↑/↓ input history · approvals appear above the composer</div>
+    <form id="f">
+      <textarea id="in" rows="1" placeholder="Type a task… (Enter to send, Shift+Enter for a new line)"></textarea>
+      <button id="send">send</button>
+    </form>
+    <div class="hint"><kbd>enter</kbd> send · <kbd>shift+enter</kbd> newline · <kbd>↑</kbd> history when empty · approvals appear above the composer</div>
   </main>
 </div>
 <div id="modalWrap"><div id="modal">
   <div class="mhead"><b>Settings</b><button onclick="closeSettings()">✕</button></div>
   <div class="mtabs">
     <button class="mtab active" data-t="general">Model</button>
+    <button class="mtab" data-t="tools">Tools</button>
     <button class="mtab" data-t="projects">Projects</button>
     <button class="mtab" data-t="mcp">MCP</button>
     <button class="mtab" data-t="safety">Safety</button>
   </div>
   <div class="mpane active" data-p="general" id="paneGeneral"></div>
+  <div class="mpane" data-p="tools" id="paneTools"></div>
   <div class="mpane" data-p="projects" id="paneProjects"></div>
   <div class="mpane" data-p="mcp" id="paneMCP"></div>
   <div class="mpane" data-p="safety" id="paneSafety"></div>
@@ -227,23 +287,26 @@ const indexHTML = `<!doctype html>
 </div></div>
 <script>window.__OMNI_TOOLS__ = __OMNI_TOOLS_JSON__;</script>
 <script>
-// server-injected catalog for the sidebar (see ipc/http.go renderIndex)
-const CATALOG = window.__OMNI_TOOLS__ || {tools: [], mcp: []};
+// server-injected catalog (see ipc/http.go renderIndex): tools + MCP
+// servers + projects. Tools/MCP render in the settings modal; projects in
+// the sidebar.
+const CATALOG = window.__OMNI_TOOLS__ || {tools: [], mcp: [], projects: []};
 const hdr = document.getElementById('hdr'), modelChip = document.getElementById('modelChip'),
       meter = document.getElementById('meter'), tokrate = document.getElementById('tokrate'),
       banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
       form = document.getElementById('f'), input = document.getElementById('in'),
       modelSel = document.getElementById('modelSel'),
       openList = document.getElementById('openList'), recentList = document.getElementById('recentList'),
-      toolsList = document.getElementById('toolsList'), mcpList = document.getElementById('mcpList'),
       projList = document.getElementById('projList'),
-      sideFoot = document.getElementById('sideFoot'), footText = document.getElementById('footText'),
-      gearTop = document.getElementById('gearTop');
+      footText = document.getElementById('footText'), spendFoot = document.getElementById('spendFoot'),
+      spendChip = document.getElementById('spendChip'),
+      boardPane = document.getElementById('boardPane'),
+      viewBoard = document.getElementById('viewBoard'), viewChat = document.getElementById('viewChat');
 let nextId = 1, hdrBase = 'omni';
 
-// ── per-session views (multi-session GUI, v1.1) ─────────────────────────
-// Each open session owns a hidden log div and its own input history; the
-// sidebar lists them. Notifications carry sessionId and route themselves.
+// ── per-session views (multi-session) ───────────────────────────────────
+// Each open session owns a hidden log div and its own input history.
+// Notifications carry sessionId and route themselves.
 const views = {};            // sid → {el, streamEl, inputHistory, historyPos}
 let activeSid = null;
 
@@ -258,7 +321,6 @@ function viewOf(sid) {
 }
 
 function renderSidebar() {
-  // open sessions
   openList.innerHTML = '';
   for (const sid of Object.keys(views)) {
     const b = document.createElement('button');
@@ -267,7 +329,6 @@ function renderSidebar() {
     b.onclick = () => switchSession(sid);
     openList.appendChild(b);
   }
-  // projects/workspaces
   projList.innerHTML = '';
   for (const pr of (CATALOG.projects || [])) {
     const b = document.createElement('button');
@@ -277,7 +338,7 @@ function renderSidebar() {
       const badge = document.createElement('span');
       badge.id = 'reviewBadge';
       badge.className = 'badge m';
-      badge.style.marginLeft = '6px';
+      badge.style.marginLeft = 'auto';
       b.appendChild(badge);
     }
     b.title = pr.path;
@@ -287,40 +348,14 @@ function renderSidebar() {
       try {
         await rpc('workspace.switch', {name: pr.name});
         row('▸', 'switched to workspace ' + pr.name + ' (' + pr.path + ')', 'dim');
-        await renderRecent(); // session lists are per-workspace
-        renderSidebar();      // active highlight
+        await renderRecent();
+        renderSidebar();
       } catch (e) {
         b.textContent = pr.name;
         row('▸', 'workspace switch failed: ' + e.message, 'err');
       }
     };
     projList.appendChild(b);
-  }
-  // tools
-  toolsList.innerHTML = '';
-  for (const t of CATALOG.tools) {
-    const d = document.createElement('div');
-    d.className = 'toolrow';
-    const n = document.createElement('span'); n.className = 'tname'; n.textContent = t.name; n.title = t.description || t.name;
-    const b = document.createElement('span');
-    b.className = 'badge' + (t.perm === 'readonly' ? ' r' : (t.perm === 'mcp' ? ' m' : ''));
-    b.textContent = t.perm === 'readonly' ? 'ro' : (t.perm === 'mcp' ? 'mcp' : 'ask');
-    d.appendChild(n); d.appendChild(b); toolsList.appendChild(d);
-  }
-  // mcp servers
-  mcpList.innerHTML = '';
-  for (const s of CATALOG.mcp) {
-    const d = document.createElement('div');
-    d.className = 'toolrow';
-    const n = document.createElement('span'); n.className = 'tname'; n.textContent = s.name;
-    const b = document.createElement('span'); b.className = 'badge';
-    b.textContent = s.tools + ' tools' + (s.sampling ? ' · sampling' : '');
-    d.appendChild(n); d.appendChild(b); mcpList.appendChild(d);
-  }
-  if (!CATALOG.mcp.length) {
-    const d = document.createElement('div'); d.className = 'toolrow';
-    d.innerHTML = '<span class="tname" style="color:var(--dim)">none configured</span>';
-    mcpList.appendChild(d);
   }
 }
 
@@ -333,7 +368,7 @@ async function renderRecent() {
       b.className = 'sideitem';
       b.textContent = s.id.slice(0, 10);
       const sub = document.createElement('span'); sub.className = 'sub';
-      sub.textContent = (s.firstTask || '').slice(0, 16);
+      sub.textContent = (s.firstTask || '').slice(0, 14);
       b.appendChild(sub);
       b.onclick = () => switchSession(s.id);
       recentList.appendChild(b);
@@ -341,12 +376,11 @@ async function renderRecent() {
   } catch {}
 }
 
-// ── tiny markdown renderer (stdlib-free, v1.1 Tier-2) ───────────────────
-// Handles: fenced code blocks, inline code spans, **bold**, *italic*,
-// headings, bullet/numbered lists, paragraphs. Everything is HTML-escaped
-// first — no injection path from model output.
-// (No literal backticks below: this file is a Go raw string; BT is the
-// backtick character, built via char code.)
+// ── tiny markdown renderer (stdlib-free) ────────────────────────────────
+// Fenced code blocks (with language chip + copy), inline code spans,
+// **bold**, *italic*, headings, lists, paragraphs. HTML-escaped first —
+// no injection path from model output. No literal backticks below: this
+// file is a Go raw string; BT is the backtick character via char code.
 
 function esc(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -359,17 +393,24 @@ function inlineMd(s) {
   h = h.replace(/\*([^*\n]+)\*/g, '<i>$1</i>');
   return h;
 }
+let mdCopySeq = 0;
 function mdToHtml(src) {
   const lines = src.split('\n');
-  let html = '', inCode = false, inList = false, listTag = '';
+  let html = '', inCode = false, codeLang = '', inList = false, listTag = '';
   const closeList = () => { if (inList) { html += '</' + listTag + '>'; inList = false; } };
   const fence = new RegExp('^' + BT + BT + BT + '(\\w*)\\s*$');
   for (const raw of lines) {
     const m = raw.match(fence);
     if (m) {
       closeList();
-      if (!inCode) { html += '<pre class="mdcode">'; inCode = true; }
-      else { html += '</pre>'; inCode = false; }
+      if (!inCode) {
+        codeLang = m[1] || '';
+        html += '<div class="mdcodewrap">';
+        if (codeLang) html += '<span class="mdlang">' + esc(codeLang) + '</span>';
+        html += '<button class="mdcopy" data-seq="' + (++mdCopySeq) + '">copy</button>';
+        html += '<pre class="mdcode" data-seq="' + mdCopySeq + '">';
+        inCode = true;
+      } else { html += '</pre></div>'; inCode = false; }
       continue;
     }
     if (inCode) { html += esc(raw) + '\n'; continue; }
@@ -393,23 +434,32 @@ function mdToHtml(src) {
     html += '<p>' + inlineMd(t) + '</p>';
   }
   closeList();
-  if (inCode) html += '</pre>';
+  if (inCode) html += '</pre></div>';
   return html;
 }
+// event delegation for code-copy buttons (works inside streaming-safe rows)
+document.addEventListener('click', ev => {
+  const btn = ev.target.closest ? ev.target.closest('.mdcopy') : null;
+  if (!btn) return;
+  const pre = document.querySelector('.mdcode[data-seq="' + btn.dataset.seq + '"]');
+  if (pre && navigator.clipboard) {
+    navigator.clipboard.writeText(pre.textContent).then(() => {
+      btn.textContent = 'copied';
+      setTimeout(() => { btn.textContent = 'copy'; }, 1200);
+    }).catch(() => {});
+  }
+});
 // ── end markdown ────────────────────────────────────────────────────────
 
 function row(prefix, text, cls, sid) {
   if (sid === undefined) sid = activeSid;
   const v = viewOf(sid);
   const d = document.createElement('div'); d.className = 'row';
-  // turn speaker into visual identity: your words are accent-tinted,
-  // omni's are neutral with a border (readability, v1.1)
   const who = prefix.trim();
   if (who === 'you') d.className += ' you';
   else if (who === 'omni') d.className += ' ai';
   const p = document.createElement('span'); p.className = 'pref'; p.textContent = prefix.padStart(9) + ' ';
   const t = document.createElement('span'); if (cls) t.className = cls;
-  // assistant text renders as markdown; everything else stays plain
   if (who === 'omni' && !cls) t.innerHTML = mdToHtml(text);
   else t.textContent = text;
   d.appendChild(p); d.appendChild(t); v.el.appendChild(d);
@@ -457,7 +507,7 @@ function respond(decision, sid) {
 
 function handleNotif(n) {
   const p = n.params || {};
-  const sid = p.sessionId || activeSid; // session-tagged routing
+  const sid = p.sessionId || activeSid;
   switch (n.method) {
     case 'stream.delta': stream(p.text, sid); break;
     case 'stream.reasoning': break;
@@ -492,18 +542,19 @@ function handleNotif(n) {
       break;
     case 'board.updated':
       if (boardPane.className === 'active') renderBoard();
-      refreshBoardBadges(); // review badge + toast on transitions
+      refreshBoardBadges();
       break;
     case 'turn.complete':
       closeStream(sid);
       const cls = p.reason === 'done' ? 'ok' : (p.reason === 'interrupted' ? 'warn' : (p.error ? 'err' : 'warn'));
       row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : '') + ' · ' + (p.durationMs || 0) + 'ms · tokens ' + (p.tokensIn || 0) + '/' + (p.tokensOut || 0), cls, sid);
       renderRecent();
-      if (boardPane.className === 'active') renderBoard(); // workers move cards
+      refreshSpend();
+      if (boardPane.className === 'active') renderBoard();
       if (p.reason === 'error' && sid !== activeSid) toast('omni: worker error', 'session ' + (sid || '').slice(0, 8) + ': ' + (p.error || '').slice(0, 120));
       break;
     case 'usage':
-      if (sid && sid !== activeSid) break; // telemetry belongs to the visible tab
+      if (sid && sid !== activeSid) break;
       meter.style.width = p.windowTokens > 0 ? Math.min(100, p.contextTokens / p.windowTokens * 100) + '%' : '0';
       tokrate.textContent = (p.tokPerSec || 0).toFixed(1) + ' tok/s';
       break;
@@ -513,33 +564,43 @@ function firstLine(s) { return s.split('\n')[0].slice(0, 100); }
 
 const es = new EventSource('/events');
 es.onmessage = e => { try { handleNotif(JSON.parse(e.data)); } catch {} };
-es.onerror = () => { hdr.textContent = 'omni — event stream lost (reconnecting…)'; };
+es.onerror = () => { hdr.textContent = 'event stream lost — reconnecting…'; };
 
-// boot: the GUI NEVER has a null session — reload auto-resumes the most
-// recent one (reload-and-continue is the default), or creates one. More
-// sessions open as sidebar entries on demand.
+// ── spend chip (today's tokens + optional cost, Tier-A visibility) ──────
+async function refreshSpend() {
+  try {
+    const s = await rpc('settings.get', {});
+    let txt = (s.spend.tokens || 0).toLocaleString() + ' tok today';
+    if (s.spend.costUsd > 0) txt += ' · $' + s.spend.costUsd.toFixed(4);
+    if (s.spend.cap > 0) txt += ' / ' + s.spend.cap.toLocaleString();
+    spendChip.textContent = txt;
+    spendChip.title = 'tokens used today in this workspace' + (s.spend.cap > 0 ? ' (cap ' + s.spend.cap.toLocaleString() + ')' : ' (uncapped)');
+    spendFoot.innerHTML = '<b>today</b> ' + (s.spend.tokens || 0).toLocaleString() + ' tok' +
+      (s.spend.costUsd > 0 ? ' · $' + s.spend.costUsd.toFixed(4) : '');
+  } catch {}
+}
+
+// ── boot: never a null session; reload auto-resumes the newest ──────────
 async function boot() {
   try {
     const init = await rpc('initialize', {protocol: 1, client: 'web-gui'});
     hdrBase = init.model || 'omni';
     modelChip.textContent = hdrBase;
-    // write into the inner span — writing textContent to the outer footer
-    // element would wipe the gear button inside it (the bug that hid
-    // settings for a day; see TestGUIShellMarkup)
-    footText.textContent = 'omni v' + (init.version || '?') + ' @ ' + (init.baseUrl || '').replace(/^https?:\/\//, '');
+    footText.innerHTML = '<b>omni v' + (init.version || '?') + '</b><br>' +
+      (init.baseUrl || '').replace(/^https?:\/\//, '');
     renderSidebar();
     renderRecent();
     refreshModelSel();
+    refreshSpend();
     const sessions = (await rpc('session.list', {})).sessions || [];
     if (sessions.length) await switchSession(sessions[0].id);
     else await newSession();
   } catch (e) {
-    hdr.textContent = 'omni — ' + e.message;
+    hdr.textContent = 'connection failed: ' + e.message;
   }
 }
 
 function renderSnapshot(snap, sid) {
-  // replay a resumed session's history into its view
   const msgs = (snap && snap.messages) || [];
   for (const m of msgs) {
     if (!m.content) continue;
@@ -581,13 +642,14 @@ async function newSession() {
     renderRecent();
   } catch (e) { row('▸', e.message, 'err'); }
 }
-boot();
 
+// ── composer: multiline (shift+enter newline), auto-grow, ↑ history ─────
 form.onsubmit = async ev => {
   ev.preventDefault();
   const text = input.value.trim();
   if (!text) return;
   input.value = '';
+  autoGrow();
   const v = viewOf(activeSid);
   v.inputHistory.push(text);
   if (v.inputHistory.length > 100) v.inputHistory.shift();
@@ -597,24 +659,139 @@ form.onsubmit = async ev => {
     await rpc('turn.submit', {sessionId: activeSid, text, idempotencyKey: 'gui-' + Date.now() + '-' + Math.random().toString(36).slice(2)});
   } catch (e) { row('▸', e.message, 'err'); }
 };
-
+function autoGrow() {
+  input.style.height = 'auto';
+  input.style.height = Math.min(200, input.scrollHeight) + 'px';
+}
+input.addEventListener('input', autoGrow);
 input.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' && !ev.shiftKey) {
+    ev.preventDefault();
+    form.requestSubmit ? form.requestSubmit() : form.onsubmit(new Event('submit'));
+    return;
+  }
   const v = viewOf(activeSid);
-  if (ev.key === 'ArrowUp' && v.inputHistory.length) {
+  if (ev.key === 'ArrowUp' && input.value === '' && v.inputHistory.length) {
     ev.preventDefault();
     v.historyPos = Math.min(v.historyPos + 1, v.inputHistory.length - 1);
     input.value = v.inputHistory[v.inputHistory.length - 1 - v.historyPos];
+    autoGrow();
   } else if (ev.key === 'ArrowDown' && v.historyPos >= 0) {
     ev.preventDefault();
     v.historyPos--;
     input.value = v.historyPos < 0 ? '' : v.inputHistory[v.inputHistory.length - 1 - v.historyPos];
+    autoGrow();
   }
 });
 
-// ── settings modal (v1.1) ───────────────────────────────────────────────
-let S = null; // current snapshot
-document.getElementById('gearBtn').onclick = openSettings;
-gearTop.onclick = openSettings;
+// Escape: close the modal, or leave the board back to chat
+document.addEventListener('keydown', ev => {
+  if (ev.key !== 'Escape') return;
+  const mw = document.getElementById('modalWrap');
+  if (mw.classList.contains('open')) { closeSettings(); return; }
+  if (boardPane.className === 'active') setPane('chat');
+});
+
+// ── board pane ──────────────────────────────────────────────────────────
+viewBoard.onclick = () => setPane('board');
+viewChat.onclick = () => setPane('chat');
+function setPane(p) {
+  const boardMode = p === 'board';
+  boardPane.className = boardMode ? 'active' : '';
+  document.getElementById('log').style.display = boardMode ? 'none' : '';
+  document.getElementById('f').style.display = boardMode ? 'none' : '';
+  document.querySelector('.hint').style.display = boardMode ? 'none' : '';
+  viewBoard.className = 'viewbtn' + (boardMode ? ' active' : '');
+  viewChat.className = 'viewbtn' + (!boardMode ? ' active' : '');
+  if (boardMode) renderBoard();
+}
+
+const COLS = ['backlog', 'todo', 'in-progress', 'review', 'done'];
+async function renderBoard() {
+  try {
+    const snap = await rpc('board.get', {});
+    refreshBoardBadges(snap);
+    boardPane.innerHTML = '';
+    for (const col of COLS) {
+      const colEl = el('div', 'bcol');
+      colEl.appendChild(el('h4', null, col));
+      if (col === 'todo') {
+        const add = el('div', 'badd');
+        const inp = el('input'); inp.placeholder = 'new card…';
+        inp.onkeydown = async ev => {
+          if (ev.key !== 'Enter' || !inp.value.trim()) return;
+          await rpc('board.add', {title: inp.value.trim(), column: 'todo'});
+          renderBoard();
+        };
+        add.appendChild(inp); colEl.appendChild(add);
+      }
+      for (const c of snap.cards.filter(x => x.column === col)) {
+        const card = el('div', 'bcard b-' + col);
+        card.appendChild(el('div', 't', c.title));
+        const m = el('div', 'm');
+        m.appendChild(el('span', null, c.id));
+        if (c.agent) m.appendChild(el('span', null, '· ' + c.agent));
+        if (c.session) {
+          const open = el('a', null, 'open');
+          open.onclick = () => { setPane('chat'); switchSession(c.session); };
+          m.appendChild(open);
+        }
+        const mv = el('select');
+        for (const cc of COLS) { const o = el('option', null, cc); o.value = cc; if (cc === col) o.selected = true; mv.appendChild(o); }
+        mv.onchange = async () => { await rpc('board.move', {id: c.id, column: mv.value}); renderBoard(); };
+        m.appendChild(mv);
+        if ((col === 'backlog' || col === 'todo') && !c.agent) {
+          const w = el('button', null, '▶ worker');
+          w.title = 'spawn a worker agent on this card';
+          w.onclick = async () => {
+            w.textContent = 'starting…';
+            try {
+              const res = await rpc('agent.start', {cardId: c.id});
+              row('▸', 'worker started on ' + c.id + ' — session ' + res.sessionId, 'dim');
+              renderBoard();
+            } catch (e) { w.textContent = '▶ worker'; row('▸', 'worker failed: ' + e.message, 'err'); }
+          };
+          m.appendChild(w);
+        }
+        card.appendChild(m);
+        colEl.appendChild(card);
+      }
+      boardPane.appendChild(colEl);
+    }
+  } catch (e) { boardPane.innerHTML = ''; boardPane.appendChild(el('div', 'mnote', 'board unavailable: ' + e.message)); }
+}
+
+// ── board notifications + review badge ──────────────────────────────────
+let lastReviewIds = {};
+let toastAsked = false;
+function toast(title, body) {
+  if (!('Notification' in window)) return;
+  if (Notification.permission === 'granted') {
+    try { new Notification(title, {body}); } catch {}
+  } else if (!toastAsked && Notification.permission !== 'denied') {
+    toastAsked = true;
+    Notification.requestPermission();
+  }
+}
+async function refreshBoardBadges(pre) {
+  try {
+    const snap = pre || await rpc('board.get', {});
+    const inReview = snap.cards.filter(c => c.column === 'review');
+    const badgeEl = document.getElementById('reviewBadge');
+    if (badgeEl) badgeEl.textContent = inReview.length || '';
+    if (Object.keys(lastReviewIds).length) {
+      for (const c of inReview) {
+        if (!lastReviewIds[c.id]) toast('omni: card ready for review', c.id + ' — ' + c.title);
+      }
+    }
+    lastReviewIds = {};
+    for (const c of inReview) lastReviewIds[c.id] = true;
+  } catch {}
+}
+
+// ── settings modal ──────────────────────────────────────────────────────
+let S = null;
+document.getElementById('gearTop').onclick = openSettings;
 
 async function openSettings() {
   try {
@@ -637,12 +814,11 @@ function el(tag, cls, text) {
 }
 
 function renderSettings() {
-  renderGeneral(); renderProjects(); renderMCP(); renderSafety();
+  renderGeneral(); renderTools(); renderProjects(); renderMCP(); renderSafety();
 }
 
 function renderGeneral() {
   const p = document.getElementById('paneGeneral'); p.innerHTML = '';
-  // ── saved model presets (switch between endpoints/models) ──
   p.appendChild(el('div', 'mdh', 'Saved models'));
   for (const pr of (S.profiles || [])) {
     const r = el('div', 'mrow');
@@ -725,35 +901,36 @@ function renderGeneral() {
   }
 }
 
-// refreshModelSel fills the topbar dropdown with saved presets (current
-// endpoint+model appears as the active entry even with no profile saved).
-async function refreshModelSel() {
-  try {
-    S = await rpc('settings.get', {});
-    modelSel.innerHTML = '';
-    const cur = el('option', null, S.model + ' (current)'); cur.value = '__current__'; modelSel.appendChild(cur);
-    for (const pr of (S.profiles || [])) {
-      if (pr.active) continue;
-      const o = el('option', null, pr.name); o.value = pr.name; modelSel.appendChild(o);
+// Tools tab: the full catalog with search — moved out of the sidebar where
+// it was read-only filler (DECISIONS #36)
+function renderTools() {
+  const p = document.getElementById('paneTools'); p.innerHTML = '';
+  const search = el('input', 'minput'); search.id = 'toolSearch';
+  search.placeholder = 'filter tools…';
+  const list = el('div');
+  const draw = () => {
+    const q = search.value.trim().toLowerCase();
+    list.innerHTML = '';
+    let shown = 0;
+    for (const t of (CATALOG.tools || [])) {
+      if (q && (t.name + ' ' + (t.description || '')).toLowerCase().indexOf(q) < 0) continue;
+      shown++;
+      const r = el('div', 'mrow');
+      const nm = el('span', 'grow wrap');
+      nm.innerHTML = '<b>' + esc(t.name) + '</b> <span class="badge' +
+        (t.perm === 'readonly' ? '' : (t.perm === 'mcp' ? ' m' : '')) + '">' +
+        (t.perm === 'readonly' ? 'read-only' : (t.perm === 'mcp' ? 'mcp' : 'ask first')) + '</span>';
+      const d = el('div', 'desc'); d.textContent = t.description || '';
+      nm.appendChild(document.createElement('br')); nm.appendChild(d);
+      r.appendChild(nm);
+      list.appendChild(r);
     }
-    modelSel.style.display = (S.profiles && S.profiles.some(pr => !pr.active)) ? '' : 'none';
-  } catch {}
+    if (!shown) list.appendChild(el('div', 'mrow', 'no tools match'));
+  };
+  search.oninput = draw;
+  p.appendChild(search); p.appendChild(list);
+  draw();
 }
-modelSel.onchange = async () => {
-  const name = modelSel.value;
-  if (name === '__current__') return;
-  row('▸', 'switching model to ' + name + '…', 'dim');
-  try {
-    const res = await rpc('settings.useModelProfile', {name});
-    row('▸', res.note || 'switched', 'dim');
-    S = await rpc('settings.get', {});
-    modelChip.textContent = S.model;
-    await refreshModelSel();
-  } catch (e) {
-    row('▸', 'model switch failed: ' + e.message, 'err');
-    await refreshModelSel(); // revert the dropdown
-  }
-};
 
 function renderProjects() {
   const p = document.getElementById('paneProjects'); p.innerHTML = '';
@@ -818,12 +995,13 @@ function renderSafety() {
     ['process sandbox (command trees die with their command)', S.sandbox],
     ['pre-approved read-only commands', S.allowReadonly],
     ['review file edits via approval flow', S.reviewEdits],
+    ['daily token cap (' + (S.spend.cap ? S.spend.cap.toLocaleString() + ' tokens' : 'uncapped') + ')', S.spend.cap > 0],
   ];
   for (const [label, on] of rows) {
     const r = el('div', 'mrow');
     r.appendChild(el('span', 'grow', label));
     const t = el('input', 'toggle'); t.type = 'checkbox'; t.checked = on;
-    t.disabled = true; t.title = 'edit in config.json (safety section)';
+    t.disabled = true; t.title = 'edit in config.json';
     r.appendChild(t); p.appendChild(r);
   }
   p.appendChild(el('div', 'mnote', 'safety toggles are read-only here by design — they belong in the reviewed config file'));
@@ -834,112 +1012,35 @@ async function openSettingsRefresh() {
   renderSettings(); note('');
 }
 
-// ── kanban board pane (v1.1 multi-agent) ────────────────────────────────
-const boardPane = document.getElementById('boardPane'),
-      viewBoard = document.getElementById('viewBoard'), viewChat = document.getElementById('viewChat');
-const COLS = ['backlog', 'todo', 'in-progress', 'review', 'done'];
-
-viewBoard.onclick = () => setPane('board');
-viewChat.onclick = () => setPane('chat');
-function setPane(p) {
-  const boardMode = p === 'board';
-  boardPane.className = boardMode ? 'active' : '';
-  document.getElementById('log').style.display = boardMode ? 'none' : '';
-  document.getElementById('f').style.display = boardMode ? 'none' : '';
-  document.querySelector('.hint').style.display = boardMode ? 'none' : '';
-  viewBoard.className = 'viewbtn' + (boardMode ? ' active' : '');
-  viewChat.className = 'viewbtn' + (!boardMode ? ' active' : '');
-  if (boardMode) renderBoard();
-}
-
-async function renderBoard() {
+// ── model quick switcher (topbar) ───────────────────────────────────────
+async function refreshModelSel() {
   try {
-    const snap = await rpc('board.get', {});
-    refreshBoardBadges(snap);
-    boardPane.innerHTML = '';
-    for (const col of COLS) {
-      const colEl = el('div', 'bcol');
-      colEl.appendChild(el('h4', null, col));
-      if (col === 'todo') {
-        const add = el('div', 'badd');
-        const inp = el('input'); inp.placeholder = 'new card…';
-        inp.onkeydown = async ev => {
-          if (ev.key !== 'Enter' || !inp.value.trim()) return;
-          await rpc('board.add', {title: inp.value.trim(), column: 'todo'});
-          renderBoard();
-        };
-        add.appendChild(inp); colEl.appendChild(add);
-      }
-      for (const c of snap.cards.filter(x => x.column === col)) {
-        const card = el('div', 'bcard');
-        card.appendChild(el('div', 't', c.title));
-        const m = el('div', 'm');
-        m.appendChild(el('span', null, c.id));
-        if (c.agent) m.appendChild(el('span', null, '· ' + c.agent));
-        if (c.session) {
-          const open = el('a', null, 'open');
-          open.onclick = () => { setPane('chat'); switchSession(c.session); };
-          m.appendChild(open);
-        }
-        const mv = el('select');
-        for (const cc of COLS) { const o = el('option', null, cc); o.value = cc; if (cc === col) o.selected = true; mv.appendChild(o); }
-        mv.onchange = async () => { await rpc('board.move', {id: c.id, column: mv.value}); renderBoard(); };
-        m.appendChild(mv);
-        if ((col === 'backlog' || col === 'todo') && !c.agent) {
-          const w = el('button', null, '▶ worker');
-          w.title = 'spawn a worker agent on this card';
-          w.onclick = async () => {
-            w.textContent = 'starting…';
-            try {
-              const res = await rpc('agent.start', {cardId: c.id});
-              row('▸', 'worker started on ' + c.id + ' — session ' + res.sessionId, 'dim');
-              renderBoard();
-            } catch (e) { w.textContent = '▶ worker'; row('▸', 'worker failed: ' + e.message, 'err'); }
-          };
-          m.appendChild(w);
-        }
-        card.appendChild(m);
-        colEl.appendChild(card);
-      }
-      boardPane.appendChild(colEl);
+    S = await rpc('settings.get', {});
+    modelSel.innerHTML = '';
+    const cur = el('option', null, S.model + ' (current)'); cur.value = '__current__'; modelSel.appendChild(cur);
+    for (const pr of (S.profiles || [])) {
+      if (pr.active) continue;
+      const o = el('option', null, pr.name); o.value = pr.name; modelSel.appendChild(o);
     }
-  } catch (e) { boardPane.innerHTML = ''; boardPane.appendChild(el('div', 'mnote', 'board unavailable: ' + e.message)); }
-}
-
-// ── board notifications + review badge (v1.1 Tier-A) ────────────────────
-// Unattended workers are only useful if you hear about it: a desktop toast
-// (Notification API, graceful when denied) fires when a card REACHES
-// review, and the projects section shows a badge with the review count.
-let lastReviewIds = {}; // cards seen in review last refresh
-let toastAsked = false;
-
-function toast(title, body) {
-  if (!('Notification' in window)) return;
-  if (Notification.permission === 'granted') {
-    try { new Notification(title, {body}); } catch {}
-  } else if (!toastAsked && Notification.permission !== 'denied') {
-    toastAsked = true;
-    Notification.requestPermission(); // best-effort; a later event will toast
-  }
-}
-
-async function refreshBoardBadges(pre) {
-  try {
-    const snap = pre || await rpc('board.get', {});
-    const inReview = snap.cards.filter(c => c.column === 'review');
-    const badgeEl = document.getElementById('reviewBadge');
-    if (badgeEl) badgeEl.textContent = inReview.length || '';
-    // toast only on NEW arrivals (not on first paint of a reload)
-    if (Object.keys(lastReviewIds).length) {
-      for (const c of inReview) {
-        if (!lastReviewIds[c.id]) toast('omni: card ready for review', c.id + ' — ' + c.title);
-      }
-    }
-    lastReviewIds = {};
-    for (const c of inReview) lastReviewIds[c.id] = true;
-    // worker errors arrive as turn.complete reason=error (handled there)
+    modelSel.style.display = (S.profiles && S.profiles.some(pr => !pr.active)) ? '' : 'none';
   } catch {}
 }
+modelSel.onchange = async () => {
+  const name = modelSel.value;
+  if (name === '__current__') return;
+  row('▸', 'switching model to ' + name + '…', 'dim');
+  try {
+    const res = await rpc('settings.useModelProfile', {name});
+    row('▸', res.note || 'switched', 'dim');
+    S = await rpc('settings.get', {});
+    modelChip.textContent = S.model;
+    await refreshModelSel();
+  } catch (e) {
+    row('▸', 'model switch failed: ' + e.message, 'err');
+    await refreshModelSel();
+  }
+};
+boot();
 </script>
 </body>
 </html>

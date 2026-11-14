@@ -4,6 +4,20 @@ All notable changes to omni-harness. Dates are 2026.
 
 ## Unreleased (1.1 line)
 
+### Changed
+- **GUI polish 2 (production look)** — the sidebar now carries only
+  navigation (projects, sessions, recent); the read-only tools list moved
+  into a searchable **Tools** tab in settings (full descriptions, permission
+  badges) alongside the MCP tab; **chat is bubble-styled** (your messages
+  accent-right, omni bordered-left) with code blocks that show their
+  language and a working copy button; the composer is a **multiline
+  textarea** (Enter sends, Shift+Enter newline, auto-grow, ↑ history when
+  empty); Escape closes the modal / leaves the board; refined dark theme
+  (scrollbars, focus rings, board cards with column accent stripes, spend
+  chip in the topbar). `omni serve` no longer refuses to start when the
+  auth token cannot be persisted — it falls back to an ephemeral token
+  (printed at startup) instead.
+
 ### Added
 - **Tier-A production guardrails** — a **daily token cap**
   (`agents.daily_token_cap`; per-workspace counter at `.omni/spend.json`,
