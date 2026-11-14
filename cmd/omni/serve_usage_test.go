@@ -60,8 +60,7 @@ func testServeHandler(t *testing.T, steps []provider.FakeStep) (*serveHandler, *
 	return h, em
 }
 
-func TestServeHandlerEmitsUsage(t *testing.T) {
-	// one tool step + final text => two model steps => two usage notifications
+func TestServeHandlerEmitsUsage(t *testing.T) { // one tool step + final text => two model steps => two usage notifications
 	h, em := testServeHandler(t, []provider.FakeStep{
 		{ToolCalls: []provider.ToolCall{{ID: "c1", Name: "read_file", Args: []byte(`{"path":"a.txt"}`)}},
 			Usage: &provider.Usage{InputTokens: 100, OutputTokens: 40}},

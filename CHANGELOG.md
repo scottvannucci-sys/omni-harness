@@ -5,6 +5,16 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Changed
+- **GUI chat readability 2 (field feedback)** — tool plumbing no longer
+  renders as chat rows: each burst of tool calls collapses into **one
+  collapsible activity line** ("⚙ 3 tool calls · 2m19s · 31.1k/1.8k tok")
+  whose details (calls, durations, previews) expand on click; a **running
+  indicator** (pulsing chip in the topbar + animated activity line) shows
+  the turn is alive; the "turn done" bookkeeping line and the new-session
+  id row are gone (failures/interrupts still announce themselves); fixed
+  the tool-done event omitting the tool name (rendered as "✓ undefined").
+
+### Changed
 - **GUI polish 2 (production look)** — the sidebar now carries only
   navigation (projects, sessions, recent); the read-only tools list moved
   into a searchable **Tools** tab in settings (full descriptions, permission

@@ -292,9 +292,11 @@ func (l serveListener) Reasoning(text string) {
 func (l serveListener) ToolStart(call provider.ToolCall) {
 	l.emit(ipc.NotifyToolEvent, map[string]any{"phase": "start", "name": call.Name, "argsPreview": oneLine(string(call.Args))})
 }
-func (l serveListener) ToolResult(_ provider.ToolCall, result string, durMS int64) {
+func (l serveListener) ToolResult(call provider.ToolCall, result string, durMS int64) {
 	prev, capped := ipc.CapPreview(result)
-	l.emit(ipc.NotifyToolEvent, map[string]any{"phase": "done", "resultPreview": prev, "durationMs": durMS, "truncated": capped})
+	// name rides the done event too — the GUI's activity summary needs it
+	// (its absence rendered as "✓ undefined"; found in the field)
+	l.emit(ipc.NotifyToolEvent, map[string]any{"phase": "done", "name": call.Name, "resultPreview": prev, "durationMs": durMS, "truncated": capped})
 }
 func (l serveListener) Compacted(evicted, kept int) {
 	l.emit(ipc.NotifyCompacted, map[string]any{"evicted": evicted, "kept": kept})

@@ -43,6 +43,22 @@ func TestRenderIndexWithoutCapabilityDefaults(t *testing.T) {
 	}
 }
 
+func TestGUIActivityModel(t *testing.T) {
+	// polish 3: tool plumbing collapses into a per-turn activity line, and
+	// the page shows a running indicator; the old noisy rows are gone
+	for _, want := range []string{"activityEnsure", "activityStart", "finalizeActivity", "details.act", "stateChip", "fmtDur", "fmtTok"} {
+		if !strings.Contains(indexHTML, want) {
+			t.Errorf("activity model missing %s", want)
+		}
+	}
+	if strings.Contains(indexHTML, "'new session ' + res.sessionId") {
+		t.Error("new-session id row still rendered — that is model-facing noise")
+	}
+	if !strings.Contains(indexHTML, "p.reason !== 'done'") {
+		t.Error("successful turns must not print a bookkeeping row")
+	}
+}
+
 func TestGUIShellMarkup(t *testing.T) {
 	for _, want := range []string{
 		`id="side"`, `id="openList"`, `id="recentList"`, `id="projList"`,

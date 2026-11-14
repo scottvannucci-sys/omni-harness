@@ -106,6 +106,27 @@ const indexHTML = `<!doctype html>
   .row.ok { color:var(--ok); } .row.warn { color:var(--warn); } .row.err { color:var(--err); }
   .row.dim { color:var(--dim); font-size:12.5px; }
   .row.dim .pref { color:var(--faint); }
+  /* per-turn activity: one collapsible line instead of model-facing noise */
+  details.act { margin:6px 0; }
+  details.act summary { list-style:none; cursor:pointer; color:var(--faint); font-size:11.5px;
+    font-family:ui-monospace,Consolas,monospace; padding:2px 0; user-select:none; }
+  details.act summary::-webkit-details-marker { display:none; }
+  details.act[open] summary { color:var(--dim); }
+  details.act.working summary { color:var(--dim); }
+  details.act.working summary::after { content:''; animation:dots 1.2s infinite steps(1); }
+  @keyframes dots { 0% { content:''; } 25% { content:'.'; } 50% { content:'..'; } 75% { content:'...'; } }
+  .actbody { color:var(--faint); font:11px ui-monospace,Consolas,monospace; padding:2px 0 4px 14px;
+    white-space:pre-wrap; word-break:break-word; }
+  .actbody .ok { color:var(--dim); }
+  .actbody .bad { color:var(--err); }
+  .sumline { color:var(--faint); font-size:11.5px; font-family:ui-monospace,Consolas,monospace; }
+  #stateChip { flex:none; font-size:12px; color:var(--dim); background:var(--panel);
+    border:1px solid var(--line); border-radius:20px; padding:3px 11px; display:none;
+    align-items:center; gap:6px; }
+  #stateChip.on { display:inline-flex; }
+  #stateChip .pulse { width:7px; height:7px; border-radius:50%; background:var(--accent);
+    animation:pulse 1.1s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
   .mdcodewrap { position:relative; margin:8px 0; }
   .mdlang { position:absolute; top:6px; right:8px; font:10px ui-monospace,Consolas,monospace;
     color:var(--faint); background:var(--panel); border:1px solid var(--line);
@@ -246,6 +267,7 @@ const indexHTML = `<!doctype html>
   <main id="main">
     <div id="topbar">
       <span id="hdr">connecting…</span>
+      <span id="stateChip"><span class="pulse"></span>running</span>
       <span class="spacer"></span>
       <span class="tchip" id="spendChip" title="tokens used today in this workspace"></span>
       <button id="viewBoard" class="viewbtn" title="kanban board">board</button>
@@ -296,6 +318,7 @@ const hdr = document.getElementById('hdr'), modelChip = document.getElementById(
       banner = document.getElementById('approval'), bannerText = document.getElementById('approvalText'),
       form = document.getElementById('f'), input = document.getElementById('in'),
       modelSel = document.getElementById('modelSel'),
+      stateChip = document.getElementById('stateChip'),
       openList = document.getElementById('openList'), recentList = document.getElementById('recentList'),
       projList = document.getElementById('projList'),
       footText = document.getElementById('footText'), spendFoot = document.getElementById('spendFoot'),
@@ -468,6 +491,7 @@ function row(prefix, text, cls, sid) {
 function stream(text, sid) {
   if (sid === undefined) sid = activeSid;
   const v = viewOf(sid);
+  if (v.act) { v.act.open = false; } // assistant text ends a tool burst
   if (!v.streamEl) {
     const d = document.createElement('div'); d.className = 'row ai';
     const p = document.createElement('span'); p.className = 'pref'; p.textContent = '     omni ';
@@ -513,12 +537,12 @@ function handleNotif(n) {
     case 'stream.reasoning': break;
     case 'tool.event':
       closeStream(sid);
-      if (p.phase === 'start') row('▸', p.name + ' ' + (p.argsPreview || ''), '', sid);
+      if (p.phase === 'start') activityStart(sid, p.name || 'tool', p.argsPreview || '');
       else if (p.phase === 'preview') {
-        row('◇', 'diff ' + (p.path || '') + ' — review before deciding', 'dim', sid);
-        (p.diff || '').split('\n').forEach(ln => row('', ln, 'dim', sid));
+        activityNote(sid, '◇ diff ' + (p.path || ''));
+        (p.diff || '').split('\n').forEach(ln => activityNote(sid, '  ' + ln));
       }
-      else row('✓', p.name + ' ' + (p.durationMs || 0) + 'ms ' + firstLine(p.resultPreview || ''), 'dim', sid);
+      else activityDone(sid, p.name || 'tool', p.durationMs || 0, p.resultPreview || '');
       break;
     case 'compacted':
       closeStream(sid);
@@ -546,8 +570,17 @@ function handleNotif(n) {
       break;
     case 'turn.complete':
       closeStream(sid);
-      const cls = p.reason === 'done' ? 'ok' : (p.reason === 'interrupted' ? 'warn' : (p.error ? 'err' : 'warn'));
-      row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : '') + ' · ' + (p.durationMs || 0) + 'ms · tokens ' + (p.tokensIn || 0) + '/' + (p.tokensOut || 0), cls, sid);
+      const v = viewOf(sid);
+      const durTxt = fmtDur(p.durationMs || 0);
+      const tokTxt = fmtTok(p.tokensIn || 0) + '/' + fmtTok(p.tokensOut || 0) + ' tok';
+      // fold the finished turn into the activity summary — a normal user
+      // cares that it finished, not the bookkeeping
+      finalizeActivity(v, durTxt + ' · ' + tokTxt);
+      if (p.reason !== 'done') {
+        const cls = p.reason === 'interrupted' ? 'warn' : (p.error ? 'err' : 'warn');
+        row('▸', 'turn ' + p.reason + (p.error ? ': ' + p.error : ''), cls, sid);
+      }
+      stateChip.classList.remove('on');
       renderRecent();
       refreshSpend();
       if (boardPane.className === 'active') renderBoard();
@@ -561,6 +594,62 @@ function handleNotif(n) {
   }
 }
 function firstLine(s) { return s.split('\n')[0].slice(0, 100); }
+
+// ── per-turn activity (v1.1 polish 3): tool plumbing collapses into one
+// collapsible line per burst instead of model-facing rows; the summary
+// carries the running state and the final bookkeeping ────────────────────
+function activityEnsure(sid) {
+  const v = viewOf(sid);
+  if (!v.act || !v.act.open) {
+    const det = document.createElement('details'); det.className = 'act working';
+    const sum = document.createElement('summary'); sum.textContent = '⚙ working';
+    const body = document.createElement('div'); body.className = 'actbody';
+    det.appendChild(sum); det.appendChild(body); v.el.appendChild(det);
+    v.act = {det, sum, body, count: 0, open: true};
+  }
+  if (sid === activeSid) scrollBottom(v);
+  return v.act;
+}
+function activityStart(sid, name, args) {
+  const act = activityEnsure(sid);
+  act.count++;
+  act.sum.textContent = '⚙ ' + name + '…';
+  const l = document.createElement('div');
+  l.textContent = '▸ ' + name + ' ' + firstLine(args);
+  act.body.appendChild(l);
+}
+function activityDone(sid, name, durMS, preview) {
+  const v = viewOf(sid);
+  if (!v.act) return;
+  const l = document.createElement('div');
+  const bad = /^Error:/.test(preview);
+  l.className = bad ? 'bad' : 'ok';
+  l.textContent = (bad ? '✗ ' : '✓ ') + name + ' · ' + fmtDur(durMS) + ' · ' + firstLine(preview);
+  v.act.body.appendChild(l);
+}
+function activityNote(sid, text) {
+  const act = activityEnsure(sid);
+  const l = document.createElement('div');
+  l.textContent = text;
+  act.body.appendChild(l);
+}
+function finalizeActivity(v, durTok) {
+  if (!v.act) return;
+  const a = v.act;
+  a.det.className = 'act';
+  let label = a.count === 0 ? 'done' : ('⚙ ' + a.count + ' tool call' + (a.count === 1 ? '' : 's'));
+  if (durTok) label += ' · ' + durTok;
+  a.sum.textContent = label;
+  a.open = false;
+  v.act = null;
+}
+function fmtDur(ms) {
+  if (ms < 1000) return ms + 'ms';
+  if (ms < 60000) return (ms / 1000).toFixed(1) + 's';
+  const m = Math.floor(ms / 60000), s = Math.round((ms % 60000) / 1000);
+  return m + 'm' + (s < 10 ? '0' : '') + s + 's';
+}
+function fmtTok(n) { return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n); }
 
 const es = new EventSource('/events');
 es.onmessage = e => { try { handleNotif(JSON.parse(e.data)); } catch {} };
@@ -638,7 +727,6 @@ async function newSession() {
     const res = await rpc('session.new', {});
     viewOf(res.sessionId);
     await switchSession(res.sessionId);
-    row('▸', 'new session ' + res.sessionId, 'dim', res.sessionId);
     renderRecent();
   } catch (e) { row('▸', e.message, 'err'); }
 }
@@ -655,6 +743,7 @@ form.onsubmit = async ev => {
   if (v.inputHistory.length > 100) v.inputHistory.shift();
   v.historyPos = -1;
   row('    you', text, '', activeSid);
+  stateChip.classList.add('on'); // running indicator until turn.complete
   try {
     await rpc('turn.submit', {sessionId: activeSid, text, idempotencyKey: 'gui-' + Date.now() + '-' + Math.random().toString(36).slice(2)});
   } catch (e) { row('▸', e.message, 'err'); }
