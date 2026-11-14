@@ -1,0 +1,15 @@
+# Line-ending policy (CI fix): gofmt requires LF, so Go sources are pinned
+# to LF regardless of the checking machine's core.autocrlf. Windows-only
+# scripts pin to CRLF.
+*.go   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.md   text eol=lf
+*.json text eol=lf
+*.rs   text eol=lf
+*.toml text eol=lf
+*.mod  text eol=lf
+*.sum  text eol=lf
+*.ps1  text eol=crlf
+*.png  binary
+*.ico  binary

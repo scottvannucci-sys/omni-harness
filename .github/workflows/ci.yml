@@ -13,6 +13,13 @@ jobs:
   gate:
     runs-on: windows-latest
     steps:
+      # the runner's global git config uses core.autocrlf=true, which turns
+      # every file CRLF on checkout and makes gofmt -l flag the whole tree
+      # (CI failure #1, v1.1) — pin LF before checkout
+      - name: Configure git line endings
+        run: git config --global core.autocrlf false
+        shell: pwsh
+
       - uses: actions/checkout@v4
 
       - name: Set up Go
@@ -44,8 +51,9 @@ jobs:
           cargo build --release
           cargo test
 
+      # runs only after build succeeded (no if:always — CI failure #2:
+      # always() ran this without the binary when earlier steps failed)
       - name: config check (defaults must validate)
-        if: always()
         shell: pwsh
         env:
           OMNI_MODEL: ci-check-model
