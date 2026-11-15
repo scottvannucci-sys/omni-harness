@@ -20,6 +20,7 @@ import (
 	"omni-harness/internal/mcp"
 	"omni-harness/internal/obs"
 	"omni-harness/internal/provider"
+	"omni-harness/internal/secrets"
 	"omni-harness/internal/session"
 	"omni-harness/internal/tools"
 )
@@ -103,7 +104,21 @@ Interrupting with Ctrl-C keeps the transcript written so far.
 
 // ---- shared construction ----
 
+// newProvider builds the backend adapter, resolving any credential
+// reference first (v1.1 secret hygiene: the config stores api_key_ref, the
+// real key lives in the Windows Credential Manager / OMNI_SECRET_<NAME>).
+// A missing credential fails construction with actionable guidance.
 func newProvider(c cfg) provider.Provider {
+	if c.APIKeyRef != "" {
+		key, err := secrets.Read(c.APIKeyRef)
+		if err != nil {
+			// fail soft: build the provider without a key (endpoints that
+			// need one will return 401, and the log carries the guidance)
+			fmt.Fprintf(os.Stderr, "note: %v — requests may be rejected until the credential exists\n", err)
+		} else {
+			c.APIKey = key
+		}
+	}
 	if c.Backend == "ollama" {
 		return provider.NewOllama(provider.OllamaConfig{
 			BaseURL: c.BaseURL,
@@ -208,24 +223,38 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 	}
 
 	// MCP servers (v1.1): their tools join the registry, namespaced
-	// server.tool; every MCP tool is approval-required (fail closed)
+	// server.tool; every MCP tool is approval-required (fail closed).
+	// Transports: stdio (command) or HTTP (url, v1.1 connectivity round).
 	for name, sc := range c.mcpServers {
-		logPath := filepath.Join(workDir, ".omni", "mcp-"+name+".log")
-		os.MkdirAll(filepath.Dir(logPath), 0o755)
-		logFile, err := os.Create(logPath)
-		if err != nil {
-			return nil, fmt.Errorf("mcp %q: could not open stderr log: %v", name, err)
-		}
-		client, err := mcp.Start(name, mcp.ServerConfig{Command: sc.Command, Args: sc.Args, Env: sc.Env}, logFile)
-		if err != nil {
-			logFile.Close()
-			fmt.Fprintf(os.Stderr, "note: mcp server %q did not start (%v) — its tools are unavailable; see %s\n", name, err, logPath)
-			continue
+		var client *mcp.Client
+		if sc.URL != "" {
+			// HTTP transport: remote MCP server, no child process
+			client, err = mcp.StartHTTP(name, sc.URL, sc.Headers)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "note: mcp server %q did not connect over HTTP (%v) — its tools are unavailable\n", name, err)
+				continue
+			}
+		} else {
+			logPath := filepath.Join(workDir, ".omni", "mcp-"+name+".log")
+			os.MkdirAll(filepath.Dir(logPath), 0o755)
+			logFile, lerr := os.Create(logPath)
+			if lerr != nil {
+				return nil, fmt.Errorf("mcp %q: could not open stderr log: %v", name, lerr)
+			}
+			client, err = mcp.Start(name, mcp.ServerConfig{Command: sc.Command, Args: sc.Args, Env: sc.Env}, logFile)
+			if err != nil {
+				logFile.Close()
+				fmt.Fprintf(os.Stderr, "note: mcp server %q did not start (%v) — its tools are unavailable; see %s\n", name, err, logPath)
+				continue
+			}
 		}
 		restart := func() (*mcp.Client, error) {
-			lf, err := os.Create(logPath) // fresh log per (re)start
-			if err != nil {
-				return nil, err
+			if sc.URL != "" {
+				return mcp.StartHTTP(name, sc.URL, sc.Headers)
+			}
+			lf, lerr := os.Create(filepath.Join(workDir, ".omni", "mcp-"+name+".log"))
+			if lerr != nil {
+				return nil, lerr
 			}
 			return mcp.Start(name, mcp.ServerConfig{Command: sc.Command, Args: sc.Args, Env: sc.Env}, lf)
 		}

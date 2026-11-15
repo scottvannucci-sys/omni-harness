@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -39,12 +40,20 @@ type CallResult struct {
 	Text    string
 }
 
-// Client is a connection to one MCP server process.
+// Client is a connection to one MCP server process (stdio) or remote
+// endpoint (HTTP, v1.1 connectivity round).
 type Client struct {
 	name string
-	cmd  *exec.Cmd
+	cmd  *exec.Cmd // nil in httpMode
 	in   io.WriteCloser
 	r    *bufio.Reader
+
+	// HTTP transport (v1.1): httpMode routes every call through
+	// callHTTP instead of the stdio pipe
+	httpMode bool
+	httpURL  string
+	hc       *http.Client
+	headers  map[string]string
 
 	wmu     sync.Mutex // serializes ALL writes to c.in (requests + responses)
 	mu      sync.Mutex // guards nextID + pending
@@ -259,6 +268,9 @@ func (c *Client) failAll(reason string) {
 }
 
 func (c *Client) call(method string, params any) (json.RawMessage, error) {
+	if c.httpMode {
+		return c.callHTTP(method, params)
+	}
 	c.mu.Lock()
 	if c.dead {
 		c.mu.Unlock()
@@ -333,8 +345,17 @@ func (c *Client) CallTool(tool string, args json.RawMessage) (CallResult, error)
 	return CallResult{IsError: out.IsError, Text: strings.Join(texts, "\n")}, nil
 }
 
-// Alive reports whether the server process is still running.
+// Alive reports whether the transport is usable: a process for stdio, or
+// "not shut down" for HTTP (liveness is per-call over HTTP).
 func (c *Client) Alive() bool {
+	if c.httpMode {
+		select {
+		case <-c.closed:
+			return false
+		default:
+			return true
+		}
+	}
 	select {
 	case <-c.closed:
 		return false
@@ -344,7 +365,17 @@ func (c *Client) Alive() bool {
 }
 
 // Close shuts the server down: stdin close → wait → hard kill on timeout.
+// In httpMode it just marks the client closed (no process to kill).
 func (c *Client) Close() error {
+	if c.httpMode {
+		c.failAll("client shutting down")
+		select {
+		case <-c.closed:
+		default:
+			close(c.closed)
+		}
+		return nil
+	}
 	c.failAll("client shutting down")
 	c.in.Close()
 	done := make(chan struct{})

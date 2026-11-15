@@ -19,7 +19,11 @@ type fileConfig struct {
 		Backend string `json:"backend"` // "openai" (default) | "ollama"
 		BaseURL string `json:"base_url"`
 		APIKey  string `json:"api_key"`
-		Model   string `json:"model"`
+		// APIKeyRef names a Windows Credential Manager entry (or
+		// OMNI_SECRET_<NAME> elsewhere) holding the real key — the ref wins
+		// when both are set (v1.1 secret hygiene)
+		APIKeyRef string `json:"api_key_ref"`
+		Model     string `json:"model"`
 	} `json:"provider"`
 	Engine struct {
 		MaxSteps           int   `json:"max_steps"`
@@ -61,6 +65,7 @@ type fileConfig struct {
 		BaseURL      string  `json:"base_url"`
 		Model        string  `json:"model"`
 		APIKey       string  `json:"api_key,omitempty"`
+		APIKeyRef    string  `json:"api_key_ref,omitempty"`    // Credential Manager reference (v1.1)
 		PricePerMTok float64 `json:"price_per_mtok,omitempty"` // optional cost display (v1.1)
 	} `json:"models"` // named model presets (v1.1); the active one is provider.*
 	MCP map[string]struct {
@@ -68,6 +73,8 @@ type fileConfig struct {
 		Args     []string          `json:"args,omitempty"`
 		Env      map[string]string `json:"env,omitempty"`
 		Sampling bool              `json:"sampling"`
+		URL      string            `json:"url,omitempty"`     // HTTP transport (v1.1): remote MCP server
+		Headers  map[string]string `json:"headers,omitempty"` // extra HTTP headers (auth etc.)
 	} `json:"mcp"`
 }
 
@@ -76,11 +83,14 @@ type mcpServerConfig struct {
 	Args     []string
 	Env      map[string]string
 	Sampling bool
+	URL      string            // HTTP transport (v1.1)
+	Headers  map[string]string // HTTP headers
 }
 
 type cfg struct {
 	provider.OpenAIConfig        // embedded: BaseURL, APIKey, Model (openai dialect)
 	Backend               string // "openai" | "ollama"; selects the adapter
+	APIKeyRef             string // Credential Manager reference (v1.1); resolves at newProvider
 	maxSteps              int
 	maxOutput             int
 	sessionsDir           string
@@ -122,6 +132,7 @@ type modelProfile struct {
 	BaseURL      string
 	Model        string
 	APIKey       string
+	APIKeyRef    string // Credential Manager reference (v1.1)
 	PricePerMTok float64
 }
 
@@ -182,6 +193,12 @@ func loadConfig() cfg {
 				if v := strings.TrimSpace(fc.Provider.APIKey); v != "" {
 					c.APIKey = v
 				}
+				// secret hygiene (v1.1): a credential reference resolves at
+				// provider construction (newProvider), not here — but we
+				// record it so newProvider can resolve it
+				if v := strings.TrimSpace(fc.Provider.APIKeyRef); v != "" {
+					c.APIKeyRef = v
+				}
 				if v := strings.TrimSpace(fc.Provider.Model); v != "" {
 					c.Model = v
 				}
@@ -216,7 +233,7 @@ func loadConfig() cfg {
 					if c.mcpServers == nil {
 						c.mcpServers = map[string]mcpServerConfig{}
 					}
-					c.mcpServers[name] = mcpServerConfig{Command: s.Command, Args: s.Args, Env: s.Env, Sampling: s.Sampling}
+					c.mcpServers[name] = mcpServerConfig{Command: s.Command, Args: s.Args, Env: s.Env, Sampling: s.Sampling, URL: s.URL, Headers: s.Headers}
 				}
 				for name, path := range fc.Projects {
 					if path == "" {
@@ -240,7 +257,7 @@ func loadConfig() cfg {
 					if c.modelProfiles == nil {
 						c.modelProfiles = map[string]modelProfile{}
 					}
-					c.modelProfiles[name] = modelProfile{Backend: backend, BaseURL: m.BaseURL, Model: m.Model, APIKey: m.APIKey, PricePerMTok: m.PricePerMTok}
+					c.modelProfiles[name] = modelProfile{Backend: backend, BaseURL: m.BaseURL, Model: m.Model, APIKey: m.APIKey, APIKeyRef: m.APIKeyRef, PricePerMTok: m.PricePerMTok}
 				}
 				if fc.Engine.Subagents != nil {
 					c.subagents = *fc.Engine.Subagents

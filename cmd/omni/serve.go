@@ -1066,6 +1066,7 @@ func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.R
 			// run the agent on the preset's provider (worker-directive style:
 			// per-turn provider, workspace default untouched)
 			nc.Backend, nc.BaseURL, nc.Model, nc.APIKey = m.Backend, m.BaseURL, m.Model, m.APIKey
+			nc.APIKeyRef = m.APIKeyRef // resolved by newProvider
 			opts.Provider = newProvider(nc)
 		}
 	}

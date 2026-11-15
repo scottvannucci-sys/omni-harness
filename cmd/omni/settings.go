@@ -61,6 +61,7 @@ func fileConfigFromCfg(c cfg) fileConfig {
 			BaseURL      string  `json:"base_url"`
 			Model        string  `json:"model"`
 			APIKey       string  `json:"api_key,omitempty"`
+			APIKeyRef    string  `json:"api_key_ref,omitempty"`
 			PricePerMTok float64 `json:"price_per_mtok,omitempty"`
 		}{}
 		for name, m := range c.modelProfiles {
@@ -69,8 +70,9 @@ func fileConfigFromCfg(c cfg) fileConfig {
 				BaseURL      string  `json:"base_url"`
 				Model        string  `json:"model"`
 				APIKey       string  `json:"api_key,omitempty"`
+				APIKeyRef    string  `json:"api_key_ref,omitempty"`
 				PricePerMTok float64 `json:"price_per_mtok,omitempty"`
-			}{m.Backend, m.BaseURL, m.Model, m.APIKey, m.PricePerMTok}
+			}{m.Backend, m.BaseURL, m.Model, m.APIKey, m.APIKeyRef, m.PricePerMTok}
 		}
 	}
 	if len(c.agentPresets) > 0 {
@@ -93,6 +95,8 @@ func fileConfigFromCfg(c cfg) fileConfig {
 			Args     []string          `json:"args,omitempty"`
 			Env      map[string]string `json:"env,omitempty"`
 			Sampling bool              `json:"sampling"`
+			URL      string            `json:"url,omitempty"`
+			Headers  map[string]string `json:"headers,omitempty"`
 		}{}
 		for name, s := range c.mcpServers {
 			fc.MCP[name] = struct {
@@ -100,7 +104,9 @@ func fileConfigFromCfg(c cfg) fileConfig {
 				Args     []string          `json:"args,omitempty"`
 				Env      map[string]string `json:"env,omitempty"`
 				Sampling bool              `json:"sampling"`
-			}{s.Command, s.Args, s.Env, s.Sampling}
+				URL      string            `json:"url,omitempty"`
+				Headers  map[string]string `json:"headers,omitempty"`
+			}{s.Command, s.Args, s.Env, s.Sampling, s.URL, s.Headers}
 		}
 	}
 	return fc

@@ -5,6 +5,19 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **MCP HTTP transport** — remote MCP servers connect over streamable HTTP
+  (`"mcp": { "name": { "url": "https://…/mcp", "headers": {…} } }`): no
+  child process, plain-JSON or SSE-framed replies both handled, custom
+  headers supported (auth), unreachable endpoints fail at handshake with
+  actionable guidance. Tested against in-process HTTP servers (plain JSON
+  + SSE framing + header passthrough).
+- **Credential-Manager keys (`api_key_ref`)** — API keys can live in the
+  Windows Credential Manager instead of plaintext config:
+  `"provider": { "api_key_ref": "omni:openai" }` (create with
+  `cmdkey /generic:omni:openai /user:anything /pass:sk-…`); model profiles
+  support it too. Resolution happens at provider construction with
+  actionable guidance when a credential is missing. Non-Windows resolves
+  `OMNI_SECRET_<NAME>` environment variables.
 - **Delegation feedback: `agent_result` tool + completion announcements** —
   the loop on spawned sub-agents is closed: the main agent can now poll a
   spawned agent's result with `agent_result` (session id from `spawn_agent`;
