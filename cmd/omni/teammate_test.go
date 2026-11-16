@@ -122,6 +122,50 @@ func TestTeammateSendStartsSecondTurn(t *testing.T) {
 	}
 }
 
+func TestAgentResultResolvesTeammateName(t *testing.T) {
+	// v1.1 teammates: agent_result accepts a teammate NAME (not just a
+	// session id) — resolution goes through the teammate registry
+	h, _ := testServeHandler(t, []provider.FakeStep{
+		{Deltas: []provider.FakeDelta{{Text: "first turn done"}}},
+		{Deltas: []provider.FakeDelta{{Text: "second turn done"}}},
+	})
+	h.mu.Lock()
+	h.cfg.maxWorkers = 3
+	h.mu.Unlock()
+	t.Cleanup(func() { h.Interrupt(); closeHandlerSessions(t, h) })
+
+	if _, rpcErr := h.SpawnTeammate("scribe", "You are the scribe. Acknowledge."); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	// wait idle, then ask by NAME
+	deadline := time.After(10 * time.Second)
+	for {
+		list := h.TeammateList()
+		if len(list.Teammates) == 1 && !list.Teammates[0].Running {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("teammate never went idle")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	res, err := h.agentResult("scribe") // by name, not session id
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status == "" || res.SessionID == "" {
+		t.Fatalf("name resolution failed: %+v", res)
+	}
+	if !strings.Contains(res.FinalText, "first turn done") {
+		t.Fatalf("wrong transcript read: %+v", res)
+	}
+	// a session-id that was never spawned is still refused
+	if _, err := h.agentResult("20260101-000000-xxxx"); err == nil {
+		t.Fatal("unspawned ids must stay refused")
+	}
+}
+
 func TestTeammateSendUnknownNameGuidance(t *testing.T) {
 	h, _ := testServeHandler(t, []provider.FakeStep{})
 	_, rpcErr := h.SendTeammate("ghost", "hello")

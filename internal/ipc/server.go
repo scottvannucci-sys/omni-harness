@@ -658,6 +658,22 @@ func (s *Server) dispatch(req *Request) {
 			return
 		}
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent.list not supported by this handler"})
+	case "agent_result":
+		var p struct {
+			SessionID string `json:"sessionId"` // session id OR teammate name
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.SessionID == "" {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "sessionId (or teammate name) required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			AgentResultByID(string) (AgentResultWire, *RPCError)
+		}); ok {
+			res, rpcErr := hs.AgentResultByID(p.SessionID)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent_result not supported by this handler"})
 	default:
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method: " + req.Method})
 	}
@@ -751,6 +767,18 @@ type UITeammate struct {
 
 type TeammatesResult struct {
 	Teammates []UITeammate `json:"teammates"`
+}
+
+// AgentResultWire is the protocol form of a spawned agent's result
+// (session id or teammate name accepted).
+type AgentResultWire struct {
+	SessionID string `json:"sessionId"`
+	Status    string `json:"status"`
+	FinalText string `json:"finalText,omitempty"`
+	ToolCalls int    `json:"toolCalls"`
+	TokensIn  int    `json:"tokensIn"`
+	TokensOut int    `json:"tokensOut"`
+	ErrHint   string `json:"errHint,omitempty"`
 }
 
 type SettingsSetResult struct {

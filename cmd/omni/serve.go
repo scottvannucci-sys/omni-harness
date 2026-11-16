@@ -909,7 +909,7 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 	ws.open[s.ID] = &serveSession{sess: s, activeCancel: cancel, activeRunning: true, turnStart: time.Now()}
 	h.sid2ws[s.ID] = ws.name
 	h.mu.Unlock()
-	h.trackSpawned(s.ID, workerName, cardID)
+	h.trackSpawnedFrom(s.ID, workerName, cardID, h.activeSess)
 
 	// worker turn: detached (returns immediately); notifications stream via
 	// the session-tagged broadcast, the board refreshes on card changes
@@ -1100,6 +1100,7 @@ func (h *serveHandler) SpawnTeammate(name, task string) (ipc.AgentStartResult, *
 		return ipc.AgentStartResult{}, rpcErr
 	}
 	h.registerTeammate(name, sid, "gui")
+	h.trackSpawnedFrom(sid, "teammate:"+name, "", h.activeSess) // agent_result + completion routing
 	h.emitTurn("", ipc.NotifyTeammates, map[string]any{})
 	return ipc.AgentStartResult{SessionID: sid, Name: name}, nil
 }
@@ -1261,8 +1262,8 @@ func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.R
 	ws.open[s.ID] = &serveSession{sess: s, activeCancel: cancel, activeRunning: true, turnStart: time.Now()}
 	h.sid2ws[s.ID] = ws.name
 	h.mu.Unlock()
-	h.trackSpawned(s.ID, label, "")
-	parentSession := h.activeParentSession() // completion announcements land here
+	h.trackSpawnedFrom(s.ID, label, "", h.activeSess) // parent recorded for completion routing
+	parentSession := h.activeParentSession()          // announcements land here
 	ws.engine.Events().Worker("-", s.ID, label, "spawned")
 	go func() {
 		runErr := ws.engine.RunTurn(opts, serveListener{h: h, sid: s.ID}, ctx, s, text)
@@ -1290,9 +1291,9 @@ func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.R
 		}
 		ws.engine.Events().Worker("-", s.ID, label, "ended:"+outcome.Reason)
 		h.emitTurn(s.ID, ipc.NotifyTurnComplete, outcome)
-		// delegation feedback: announce the result INTO the spawning
-		// session's transcript so its next turn naturally sees it
-		h.injectCompletion(parentSession, s.ID, outcome)
+		// delegation feedback: announce INTO the recorded spawning session
+		// (registry-backed routing, not the active-session heuristic)
+		h.injectCompletionBySession(parentSession, s.ID, outcome)
 		h.maybeDispatch()
 	}()
 	return s.ID, nil
@@ -1317,31 +1318,27 @@ func (h *serveHandler) activeParentSession() *session.Session {
 	return nil
 }
 
-// injectCompletion appends a completion announcement for a spawned session
-// into the parent session's transcript (best-effort: skipped when the
-// parent is nil or mid-turn). It is a system-role message so the parent
-// agent naturally reads it on its next turn without the GUI bubbling it.
-func (h *serveHandler) injectCompletion(parent *session.Session, childID string, outcome ipc.TurnOutcome) {
-	if parent == nil {
-		return
+// injectCompletionBySession appends a completion announcement for a spawned
+// session into its RECORDED parent session (registry-backed routing, v1.1
+// teammates — not the active-session heuristic). Best-effort: skipped when
+// the parent is unknown or mid-turn. System-role message so the parent
+// agent reads it naturally on its next turn.
+func (h *serveHandler) injectCompletionBySession(parentSession *session.Session, childID string, outcome ipc.TurnOutcome) {
+	if parentSession == nil {
+		return // nothing to announce into (spawned before any session was open)
 	}
 	h.mu.Lock()
-	if parent == nil {
-		h.mu.Unlock()
-		return
-	}
-	// never inject into a mid-flight parent turn
 	var running bool
 	for _, ws := range h.ws {
 		for _, st := range ws.open {
-			if st.sess != nil && st.sess.ID == parent.ID && st.activeRunning {
+			if st.sess != nil && st.sess.ID == parentSession.ID && st.activeRunning {
 				running = true
 			}
 		}
 	}
 	h.mu.Unlock()
 	if running {
-		return
+		return // never inject into a mid-flight parent turn
 	}
 	res, err := h.agentResult(childID)
 	if err != nil {
@@ -1352,7 +1349,7 @@ func (h *serveHandler) injectCompletion(parent *session.Session, childID string,
 	if outcome.Reason == "error" {
 		summary = fmt.Sprintf("[sub-agent %s FAILED: %v] %s", shortID(childID), outcome.Error, clipSummary(res.FinalText, 600))
 	}
-	_ = parent.Append(provider.Message{
+	_ = parentSession.Append(provider.Message{
 		Role:    provider.RoleSystem,
 		Content: summary,
 		Meta:    &provider.Meta{At: time.Now()},
@@ -1379,9 +1376,13 @@ func clipSummary(s string, n int) string {
 
 // spawnedInfo tracks one session this server spawned (delegation feedback).
 type spawnedInfo struct {
-	Label     string // "agent" | "model-spawned" | "worker-…"
+	Label     string // "agent" | "model-spawned" | "worker-…" | "teammate:…"
 	CardID    string // board card ("" for plain spawns)
 	StartedAt time.Time
+	// ParentSessionID is the session that spawned this agent (v1.1
+	// teammates): completion announcements route THERE specifically, not to
+	// whatever session happens to be active when the agent finishes
+	ParentSessionID string
 }
 
 // AgentResultData is what the agent_result tool returns about one spawned
@@ -1397,11 +1398,17 @@ type AgentResultData struct {
 }
 
 func (h *serveHandler) trackSpawned(sid, label, cardID string) {
+	h.trackSpawnedFrom(sid, label, cardID, h.activeSess)
+}
+
+// trackSpawnedFrom records a spawned session with its spawning parent
+// (completion announcements route to the parent, v1.1 teammates).
+func (h *serveHandler) trackSpawnedFrom(sid, label, cardID, parentSessionID string) {
 	h.mu.Lock()
 	if h.spawned == nil {
 		h.spawned = map[string]*spawnedInfo{}
 	}
-	h.spawned[sid] = &spawnedInfo{Label: label, CardID: cardID, StartedAt: time.Now()}
+	h.spawned[sid] = &spawnedInfo{Label: label, CardID: cardID, StartedAt: time.Now(), ParentSessionID: parentSessionID}
 	h.mu.Unlock()
 }
 
@@ -1412,10 +1419,18 @@ func (h *serveHandler) isSpawned(sid string) bool {
 }
 
 // agentResult reads a spawned session's transcript and summarizes it for
-// the parent agent (delegation feedback, DECISIONS #41).
-func (h *serveHandler) agentResult(sid string) (*AgentResultData, error) {
-	if !h.isSpawned(sid) {
-		return nil, fmt.Errorf("session %q was not spawned by this server — agent_result only reads spawned agents; use `omni sessions -view %s` to inspect arbitrary sessions", sid, sid)
+// the parent agent. Accepts a session id OR a teammate name (v1.1
+// teammates — names resolve through the teammate registry).
+func (h *serveHandler) agentResult(sidOrName string) (*AgentResultData, error) {
+	sid := sidOrName
+	h.mu.Lock()
+	if tm := h.teammates[sidOrName]; tm != nil {
+		sid = tm.SessionID // teammate name → its session
+	}
+	spawned := h.spawned[sid] != nil
+	h.mu.Unlock()
+	if !spawned {
+		return nil, fmt.Errorf("session %q was not spawned by this server — agent_result only reads spawned agents and teammates; use `omni sessions -view %s` to inspect arbitrary sessions", sidOrName, sidOrName)
 	}
 	ws := h.wsFor(sid)
 	h.mu.Lock()
@@ -1452,6 +1467,24 @@ func (h *serveHandler) agentResult(sid string) (*AgentResultData, error) {
 		}
 	}
 	return out, nil
+}
+
+// AgentResultByID is the protocol form of agent_result (session id or
+// teammate name accepted).
+func (h *serveHandler) AgentResultByID(idOrName string) (ipc.AgentResultWire, *ipc.RPCError) {
+	res, err := h.agentResult(idOrName)
+	if err != nil {
+		return ipc.AgentResultWire{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
+	}
+	return ipc.AgentResultWire{
+		SessionID: res.SessionID,
+		Status:    res.Status,
+		FinalText: res.FinalText,
+		ToolCalls: res.ToolCalls,
+		TokensIn:  res.TokensIn,
+		TokensOut: res.TokensOut,
+		ErrHint:   res.ErrHint,
+	}, nil
 }
 
 func (h *serveHandler) Snapshot(id string) (ipc.Snapshot, *ipc.RPCError) {
