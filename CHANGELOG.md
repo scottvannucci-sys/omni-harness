@@ -5,6 +5,18 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Durable named teammates (multi-agent arc completion)** — spawn agents
+  with a **name** (from chat via `spawn_agent`'s `name` parameter, from the
+  GUI, or the new `agent.spawnNamed` RPC) and they become **persistent and
+  addressable**: message them again any time with the `send_agent` tool or
+  the new `agent.send` RPC, and each message starts a new turn on the same
+  transcript — they remember every previous exchange. A **Teammates
+  sidebar section** lists them with live running dots (click to open their
+  session); the roster updates via a `teammates.updated` notification.
+  Duplicate names are refused with the known-names list, sends are
+  non-blocking and refused while the teammate's turn runs, and all worker
+  caps/spend caps apply. Verified live: two turns in one session, follow-up
+  honored, file created by the teammate.
 - **MCP HTTP transport** — remote MCP servers connect over streamable HTTP
   (`"mcp": { "name": { "url": "https://…/mcp", "headers": {…} } }`): no
   child process, plain-JSON or SSE-framed replies both handled, custom

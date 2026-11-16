@@ -618,6 +618,46 @@ func (s *Server) dispatch(req *Request) {
 			return
 		}
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent.spawn not supported by this handler"})
+	case "agent.spawnNamed":
+		var p struct {
+			Name string `json:"name"`
+			Task string `json:"task"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name and task required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			SpawnTeammate(string, string) (AgentStartResult, *RPCError)
+		}); ok {
+			res, rpcErr := hs.SpawnTeammate(p.Name, p.Task)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent.spawnNamed not supported by this handler"})
+	case "agent.send":
+		var p struct {
+			Name    string `json:"name"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil {
+			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "name and message required"})
+			return
+		}
+		if hs, ok := s.h.(interface {
+			SendTeammate(string, string) (bool, *RPCError)
+		}); ok {
+			res, rpcErr := hs.SendTeammate(p.Name, p.Message)
+			respond(res, rpcErr)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent.send not supported by this handler"})
+	case "agent.list":
+		if hs, ok := s.h.(interface{ TeammateList() TeammatesResult }); ok {
+			respond(hs.TeammateList(), nil)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent.list not supported by this handler"})
 	default:
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method: " + req.Method})
 	}
@@ -698,7 +738,19 @@ type BoardSnapshot struct {
 
 type AgentStartResult struct {
 	SessionID string `json:"sessionId"`
-	CardID    string `json:"cardId"`
+	CardID    string `json:"cardId,omitempty"`
+	Name      string `json:"name,omitempty"` // named teammates (v1.1)
+}
+
+// UITeammate is one named persistent agent in the sidebar.
+type UITeammate struct {
+	Name      string `json:"name"`
+	SessionID string `json:"sessionId"`
+	Running   bool   `json:"running"`
+}
+
+type TeammatesResult struct {
+	Teammates []UITeammate `json:"teammates"`
 }
 
 type SettingsSetResult struct {

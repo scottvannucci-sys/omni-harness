@@ -33,6 +33,11 @@ type Env struct {
 	// there). Returns the new session id.
 	agentSpawner func(task string) (string, error)
 
+	// named-teammate seams (v1.1 multi-agent arc): the model can create
+	// persistent named agents and message them again
+	teammateSpawner func(name, task string) (string, error)
+	teammateSender  func(name, message string) (bool, error)
+
 	// agentResulter (v1.1 delegation feedback): reads a spawned agent's
 	// result by session id (serve wires it to the transcript reader; the
 	// handler refuses sessions it didn't spawn).
@@ -97,6 +102,28 @@ func (e *Env) AgentResult(sessionID string) (string, error) {
 		return "", fmt.Errorf("no agent result reader is installed in this mode — use `omni sessions -view <id>` instead")
 	}
 	return e.agentResulter(sessionID)
+}
+
+// SetTeammateSpawner installs the named-teammate spawn hook (serve-side).
+func (e *Env) SetTeammateSpawner(f func(name, task string) (string, error)) { e.teammateSpawner = f }
+
+// SpawnTeammate creates a named persistent agent via the hook.
+func (e *Env) SpawnTeammate(name, task string) (sessionID string, err error) {
+	if e.teammateSpawner == nil {
+		return "", fmt.Errorf("no teammate spawner is installed in this mode — spawn teammates from the GUI")
+	}
+	return e.teammateSpawner(name, task)
+}
+
+// SetTeammateSender installs the named-teammate message hook (serve-side).
+func (e *Env) SetTeammateSender(f func(name, message string) (bool, error)) { e.teammateSender = f }
+
+// SendTeammate delivers a message to a named persistent agent via the hook.
+func (e *Env) SendTeammate(name, message string) (bool, error) {
+	if e.teammateSender == nil {
+		return false, fmt.Errorf("no teammate sender is installed in this mode — message teammates from the GUI")
+	}
+	return e.teammateSender(name, message)
 }
 
 func (e *Env) MarkRead(absPath string) {
