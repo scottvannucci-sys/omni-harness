@@ -51,6 +51,11 @@ const indexHTML = `<!doctype html>
   .sideitem.active { background:var(--panel); color:var(--accent); box-shadow:inset 2px 0 0 var(--accent); }
   .sideitem .sub { color:var(--faint); font-size:11px; margin-left:7px; overflow:hidden;
     text-overflow:ellipsis; }
+  .mateDot { width:7px; height:7px; border-radius:50%; background:var(--faint); margin-right:6px; flex:none; }
+  .mateDot.running { background:var(--ok); animation:pulse 1.1s ease-in-out infinite; }
+  #spawnRow { display:flex; gap:6px; margin:0 8px 4px; }
+  #spawnRow input { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:8px;
+    color:var(--text); font:12px inherit; padding:4px 8px; outline:none; min-width:0; }
   .sideitem #reviewBadge { margin-left:auto; }
   .sidebtn { display:block; width:calc(100% - 16px); margin:5px 8px; padding:6px 11px; text-align:left;
     background:none; border:1px dashed var(--line2); border-radius:8px; color:var(--dim);
@@ -259,6 +264,8 @@ const indexHTML = `<!doctype html>
     <div id="sideScroll">
       <div class="sect">projects</div>
       <div id="projList"></div>
+      <div class="sect">teammates</div>
+      <div id="mateList"></div>
       <button id="newBtn" class="sidebtn">+ new session</button>
       <div class="sect">sessions</div>
       <div id="openList"></div>
@@ -346,6 +353,7 @@ const hdr = document.getElementById('hdr'), modelChip = document.getElementById(
       stateChip = document.getElementById('stateChip'),
       openList = document.getElementById('openList'), recentList = document.getElementById('recentList'),
       projList = document.getElementById('projList'),
+      mateList = document.getElementById('mateList'),
       footText = document.getElementById('footText'), spendFoot = document.getElementById('spendFoot'),
       spendChip = document.getElementById('spendChip'),
       boardPane = document.getElementById('boardPane'),
@@ -377,6 +385,21 @@ function renderSidebar() {
     b.onclick = () => switchSession(sid);
     openList.appendChild(b);
   }
+  // durable teammates (named agents): live running dot, click to open
+  rpc('agent.list', {}).then(r => {
+    mateList.innerHTML = '';
+    for (const tm of (r.teammates || [])) {
+      const b = document.createElement('button');
+      b.className = 'sideitem' + (tm.sessionId === activeSid ? ' active' : '');
+      const dot = document.createElement('span');
+      dot.className = 'mateDot' + (tm.running ? ' running' : '');
+      dot.title = tm.running ? 'running' : 'idle — message it with send_agent or the composer';
+      b.appendChild(dot);
+      b.appendChild(document.createTextNode(tm.name));
+      b.onclick = () => switchSession(tm.sessionId);
+      mateList.appendChild(b);
+    }
+  }).catch(() => {});
   projList.innerHTML = '';
   for (const pr of (CATALOG.projects || [])) {
     const b = document.createElement('button');
@@ -588,6 +611,9 @@ function handleNotif(n) {
       break;
     case 'job.output':
       row('[' + (p.jobId || 'job') + ']', p.chunk || '', 'dim', sid);
+      break;
+    case 'teammates.updated':
+      renderSidebar(); // teammate roster changed (spawn/finish)
       break;
     case 'board.updated':
       if (boardPane.className === 'active') renderBoard();

@@ -57,6 +57,9 @@ type serveHandler struct {
 	// server spawned (agents + workers) — agent_result can only read these
 	spawned map[string]*spawnedInfo
 
+	// durable teammates (v1.1 multi-agent arc): named persistent agents
+	teammates map[string]*teammate
+
 	emitters []ipc.Emitter // every attached connection sees every stream
 }
 
@@ -166,6 +169,16 @@ func (h *serveHandler) ensureWorkspace(name string) (*wsState, error) {
 			return "", fmt.Errorf("%s", rpcErr.Message)
 		}
 		return sid, nil
+	})
+	eng.Tools.Env().SetTeammateSpawner(func(name, task string) (string, error) {
+		res, rpcErr := h.SpawnTeammate(name, task)
+		if rpcErr != nil {
+			return "", fmt.Errorf("%s", rpcErr.Message)
+		}
+		return res.SessionID, nil
+	})
+	eng.Tools.Env().SetTeammateSender(func(name, message string) (bool, error) {
+		return h.SendTeammate(name, message)
 	})
 	eng.Tools.Env().SetAgentResulter(func(sessionID string) (string, error) {
 		res, err := h.agentResult(sessionID)
@@ -1039,6 +1052,155 @@ func (h *serveHandler) AgentSpawn(text string) (ipc.AgentStartResult, *ipc.RPCEr
 	return ipc.AgentStartResult{SessionID: sid}, nil
 }
 
+// ---- durable teammates (v1.1 multi-agent arc completion) ----
+
+// teammate is a NAMED, addressable, persistent agent: one session bound to
+// a name, re-invocable across turns (send a message → a new turn runs on
+// the same transcript). The registry lives on the handler; names are
+// unique per server.
+type teammate struct {
+	SessionID string
+	Workspace string
+	Created   time.Time
+	LastSend  time.Time
+	Spawner   string // "gui" | "model" | workerName
+}
+
+// registerTeammate binds a name to a session (caller checked duplicates).
+func (h *serveHandler) registerTeammate(name, sid, spawner string) {
+	h.mu.Lock()
+	if h.teammates == nil {
+		h.teammates = map[string]*teammate{}
+	}
+	h.teammates[name] = &teammate{SessionID: sid, Workspace: h.active, Created: time.Now(), LastSend: time.Now(), Spawner: spawner}
+	h.mu.Unlock()
+}
+
+// SpawnTeammate creates a named persistent agent (capability RPC).
+func (h *serveHandler) SpawnTeammate(name, task string) (ipc.AgentStartResult, *ipc.RPCError) {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 40 {
+		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "a teammate name is required (max 40 chars)"}
+	}
+	task = strings.TrimSpace(task)
+	if task == "" {
+		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "task text is required — describe the teammate's ongoing role"}
+	}
+	h.mu.Lock()
+	if _, exists := h.teammates[name]; exists {
+		h.mu.Unlock()
+		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: fmt.Sprintf("a teammate named %q already exists — use agent.send to message it, or pick another name", name)}
+	}
+	h.mu.Unlock()
+
+	// the FIRST task mentions its name so the agent knows its identity
+	fullTask := fmt.Sprintf("You are a persistent teammate named %q. %s", name, task)
+	sid, rpcErr := h.spawnDetached(fullTask, "teammate:"+name, "")
+	if rpcErr != nil {
+		return ipc.AgentStartResult{}, rpcErr
+	}
+	h.registerTeammate(name, sid, "gui")
+	h.emitTurn("", ipc.NotifyTeammates, map[string]any{})
+	return ipc.AgentStartResult{SessionID: sid, Name: name}, nil
+}
+
+// SendTeammate delivers a follow-up message to a named agent: appended to
+// its transcript and a new turn starts on the same session (multi-turn
+// continuity). Same caps as spawn; refused while the teammate's turn is
+// still running.
+func (h *serveHandler) SendTeammate(name, message string) (bool, *ipc.RPCError) {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return false, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "message text is required"}
+	}
+	// lock discipline (DECISIONS #21): ONE explicit critical section for the
+	// lookup+state checks; the earlier draft held the lock across the whole
+	// function and re-locked mid-way — a self-deadlock the teammate tests
+	// caught before shipping
+	h.mu.Lock()
+	tm := h.teammates[name]
+	if tm == nil {
+		names := make([]string, 0, len(h.teammates))
+		for n := range h.teammates {
+			names = append(names, n)
+		}
+		h.mu.Unlock()
+		return false, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: fmt.Sprintf("no teammate named %q (known: %v)", name, names)}
+	}
+	ws := h.ws[tm.Workspace]
+	st := ws.open[tm.SessionID]
+	if st == nil {
+		h.mu.Unlock()
+		return false, &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf("teammate %q is not loaded — resume session %s first", name, tm.SessionID)}
+	}
+	if st.activeRunning {
+		h.mu.Unlock()
+		return false, &ipc.RPCError{Code: ipc.CodeServerError, Message: fmt.Sprintf("teammate %q is still running — wait for its turn to complete", name)}
+	}
+	if ws.spend.OverCap(h.cfg.dailyTokenCap) {
+		h.mu.Unlock()
+		return false, &ipc.RPCError{Code: ipc.CodeServerError, Message: "daily token cap reached — send paused until midnight"}
+	}
+	if h.workers >= h.cfg.maxWorkers {
+		h.mu.Unlock()
+		return false, &ipc.RPCError{Code: ipc.CodeServerError, Message: "worker cap reached — wait for an agent to finish"}
+	}
+	h.workers++
+	ctx, cancel := stdctx.WithCancel(stdctx.Background())
+	st.activeCancel = cancel
+	st.activeRunning = true
+	st.turnStart = time.Now()
+	sess, sid := st.sess, st.sess.ID
+	tm.LastSend = time.Now()
+	h.mu.Unlock()
+
+	// the RPC returns immediately; the follow-up turn runs detached (same
+	// grammar as spawns — a send must never block the caller)
+	go func() {
+		runErr := ws.engine.RunTurn(engine.TurnOpts{}, serveListener{h: h, sid: sid}, ctx, sess, message)
+		ws.spend.Add(sess.TotalIn + sess.TotalOut)
+		h.mu.Lock()
+		st.activeRunning = false
+		st.activeCancel = nil
+		h.workers--
+		h.mu.Unlock()
+		outcome := ipc.TurnOutcome{SessionID: sid}
+		if runErr == nil {
+			outcome.Reason = "done"
+		} else if errors.Is(runErr, engine.ErrInterrupted) {
+			outcome.Reason = "interrupted"
+		} else if errors.Is(runErr, engine.ErrTurnBudget) {
+			outcome.Reason = "budget"
+		} else if errors.Is(runErr, engine.ErrMaxSteps) {
+			outcome.Reason = "max_steps"
+		} else {
+			outcome.Reason = "error"
+			outcome.Error = runErr.Error()
+		}
+		ws.engine.Events().Worker("-", sid, "teammate:"+name, "ended:"+outcome.Reason)
+		h.emitTurn(sid, ipc.NotifyTurnComplete, outcome)
+		h.notifyBoardChanged()
+	}()
+	return true, nil
+}
+
+// TeammateList reports the named agents (capability RPC).
+func (h *serveHandler) TeammateList() ipc.TeammatesResult {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := []ipc.UITeammate{}
+	for name, tm := range h.teammates {
+		running := false
+		if ws := h.ws[tm.Workspace]; ws != nil {
+			if st := ws.open[tm.SessionID]; st != nil {
+				running = st.activeRunning
+			}
+		}
+		out = append(out, ipc.UITeammate{Name: name, SessionID: tm.SessionID, Running: running})
+	}
+	return ipc.TeammatesResult{Teammates: out}
+}
+
 // spawnDetached is the shared spawn path for GUI spawns, the model's
 // spawn_agent tool, and agent presets: slot cap → spend cap → session →
 // detached turn. label names the spawner in the event log. preset names a
@@ -1515,6 +1677,17 @@ func serveCmd(args []string) error {
 			return "", fmt.Errorf("%s", rpcErr.Message)
 		}
 		return sid, nil
+	})
+	// named durable teammates: the MODEL can create and message them
+	h.activeWS().engine.Tools.Env().SetTeammateSpawner(func(name, task string) (string, error) {
+		res, rpcErr := h.SpawnTeammate(name, task)
+		if rpcErr != nil {
+			return "", fmt.Errorf("%s", rpcErr.Message)
+		}
+		return res.SessionID, nil
+	})
+	h.activeWS().engine.Tools.Env().SetTeammateSender(func(name, message string) (bool, error) {
+		return h.SendTeammate(name, message)
 	})
 	h.activeWS().engine.Tools.Env().SetAgentResulter(func(sessionID string) (string, error) {
 		res, err := h.agentResult(sessionID)
