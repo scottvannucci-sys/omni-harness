@@ -86,9 +86,10 @@ func TestPreCompactTriggersAndCacheReused(t *testing.T) {
 	// wait for the background summary
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		eng.pc.mu.Lock()
-		ready := eng.pc.summary != ""
-		eng.pc.mu.Unlock()
+		st := eng.preCompactFor(sess)
+		st.mu.Lock()
+		ready := st.summary != ""
+		st.mu.Unlock()
 		if ready {
 			break
 		}
@@ -148,22 +149,22 @@ func TestPreCompactStaleCacheDiscarded(t *testing.T) {
 	// wait for completion
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		eng.pc.mu.Lock()
-		ready := eng.pc.summary != ""
-		eng.pc.mu.Unlock()
+		st := eng.preCompactFor(sess)
+		st.mu.Lock()
+		ready := st.summary != ""
+		st.mu.Unlock()
 		if ready {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	// mutate the prefix AFTER the snapshot (append changes the history the
-	// summary was computed over is fine, but editing content invalidates it):
-	// simplest staleness proof — append changes nothing in the PREFIX, so
-	// instead we simulate by resetting contentLen via a new watermark
-	eng.pc.mu.Lock()
-	eng.pc.contentLen = -1 // force staleness
-	eng.pc.mu.Unlock()
+	// Editing the summarized prefix after the snapshot must invalidate the
+	// cache. Simulate a hash mismatch without rewriting the whole transcript.
+	st := eng.preCompactFor(sess)
+	st.mu.Lock()
+	st.fingerprint = 0
+	st.mu.Unlock()
 
 	bigHistory(t, sess, 6)
 	s.mu.Lock()
@@ -199,9 +200,10 @@ func TestPreCompactSkipsWithoutSummarizer(t *testing.T) {
 	if _, err := eng.compactHistory(stdctx.Background(), nil, sess, "sys", nil); err != nil {
 		t.Fatal(err)
 	}
-	eng.pc.mu.Lock()
-	running := eng.pc.running
-	eng.pc.mu.Unlock()
+	st := eng.preCompactFor(sess)
+	st.mu.Lock()
+	running := st.running
+	st.mu.Unlock()
 	if running {
 		t.Fatal("no summarizer installed: background work must not start")
 	}

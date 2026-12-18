@@ -65,8 +65,15 @@ func validateConfig(c *cfg) error {
 		}
 	}
 	for name, s := range c.mcpServers {
+		if strings.TrimSpace(s.URL) != "" {
+			u, err := url.Parse(s.URL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("mcp.%s.url must be an http(s) URL", name)
+			}
+			continue
+		}
 		if strings.TrimSpace(s.Command) == "" {
-			return fmt.Errorf("mcp.%s has an empty command", name)
+			return fmt.Errorf("mcp.%s needs a command (stdio) or url (streamable HTTP)", name)
 		}
 	}
 	for name, m := range c.modelProfiles {

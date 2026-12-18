@@ -38,6 +38,9 @@ pub struct Client {
     writer: Mutex<TcpStream>,
     next_id: Mutex<i64>,
     pending: Arc<Mutex<HashMap<String, Sender<Result<Value, String>>>>>,
+    /// When set, notifications tagged with another session are discarded, so
+    /// concurrent GUI tabs/workers cannot leak tool rows or clear our state.
+    active_session: Arc<Mutex<Option<String>>>,
     pub notifs: Receiver<Notif>,
 }
 
@@ -49,8 +52,10 @@ impl Client {
         let (notif_tx, notif_rx) = channel();
         let pending: Arc<Mutex<HashMap<String, Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let active_session: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let reader_pending = Arc::clone(&pending);
+        let reader_active = Arc::clone(&active_session);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
@@ -80,6 +85,24 @@ impl Client {
                 match (method, id) {
                     (Some(m), None) => {
                         let params = v.get("params").cloned().unwrap_or(Value::Null);
+                        if let Ok(guard) = reader_active.lock() {
+                            if let Some(active) = guard.as_deref() {
+                                // Rendered turn/tool/approval/usage events are
+                                // session-scoped. Background job output is
+                                // emitted workspace-wide (session-less) by the
+                                // server today, so keep relaying that one.
+                                let tagged = params
+                                    .get("sessionId")
+                                    .and_then(|s| s.as_str())
+                                    .map(|s| s == active)
+                                    .unwrap_or(false);
+                                let workspace_job = m == "job.output"
+                                    && params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("").is_empty();
+                                if !tagged && !workspace_job {
+                                    continue;
+                                }
+                            }
+                        }
                         let _ = notif_tx.send(decode_notif(&m, &params));
                     }
                     (_, Some(id)) => {
@@ -108,8 +131,16 @@ impl Client {
             writer: Mutex::new(writer),
             next_id: Mutex::new(0),
             pending,
+            active_session,
             notifs: notif_rx,
         })
+    }
+
+    /// Restrict incoming notifications to one session. Call before submitting.
+    pub fn set_active_session(&self, session_id: &str) {
+        if let Ok(mut guard) = self.active_session.lock() {
+            *guard = Some(session_id.to_string());
+        }
     }
 
     /// One blocking request→reply round trip.
@@ -136,9 +167,13 @@ impl Client {
     }
 
     pub fn initialize(&self, client: &str) -> Result<Value, String> {
+        let mut params = json!({"protocol": PROTOCOL_VERSION, "client": client});
+        if let Some(token) = load_token() {
+            params["token"] = Value::String(token);
+        }
         self.call(
             "initialize",
-            json!({"protocol": PROTOCOL_VERSION, "client": client}),
+            params,
         )
     }
 
@@ -169,7 +204,6 @@ impl Client {
 
     /// Reconnect path: resume a saved session on a fresh connection (the
     /// server then broadcasts the running turn's stream to this client).
-    #[allow(dead_code)]
     pub fn session_resume(&self, id: &str) -> Result<Value, String> {
         self.call("session.resume", json!({"sessionId": id}))
     }
@@ -182,20 +216,37 @@ impl Client {
         .map(|_| ())
     }
 
-    pub fn turn_interrupt(&self) -> Result<bool, String> {
-        let v = self.call("turn.interrupt", json!({}))?;
+    pub fn turn_interrupt(&self, session_id: &str) -> Result<bool, String> {
+        let v = self.call("turn.interrupt", json!({"sessionId": session_id}))?;
         Ok(v.as_bool().unwrap_or(false))
     }
 
     /// Answer a pending approval request (allow_once | allow_session | deny).
-    pub fn approval_respond(&self, decision: &str) -> Result<bool, String> {
-        let v = self.call("approval.respond", json!({ "decision": decision }))?;
+    pub fn approval_respond(&self, decision: &str, session_id: &str) -> Result<bool, String> {
+        let v = self.call("approval.respond", json!({"decision": decision, "sessionId": session_id}))?;
         Ok(v.get("delivered").and_then(|d| d.as_bool()).unwrap_or(false))
     }
 
-    pub fn snapshot(&self, session_id: &str) -> Result<Value, String> {
-        self.call("state.snapshot", json!({"sessionId": session_id}))
+}
+
+/// Raw TCP carries the same random token as HTTP. Prefer an explicit
+/// OMNI_TOKEN, otherwise read the owner-only file printed by `omni serve`.
+fn load_token() -> Option<String> {
+    if let Ok(t) = std::env::var("OMNI_TOKEN") {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
     }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    let mut path = std::path::PathBuf::from(home);
+    path.push(".omni-harness");
+    path.push("http-token");
+    let t = std::fs::read_to_string(path).ok()?;
+    let t = t.trim().to_string();
+    (!t.is_empty()).then_some(t)
 }
 
 fn decode_notif(method: &str, params: &Value) -> Notif {

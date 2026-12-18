@@ -23,8 +23,14 @@ func runIPCClient(socket, tcpAddr, script string) error {
 
 	var client *ipc.Client
 	var closer io.Closer
+	var authToken string
 	switch {
 	case tcpAddr != "":
+		tok, terr := loadOrCreateToken()
+		if terr != nil {
+			return fmt.Errorf("could not read the omni TCP token: %v", terr)
+		}
+		authToken = tok
 		conn, err := net.Dial("tcp", tcpAddr)
 		if err != nil {
 			return fmt.Errorf("could not connect to %s: %v", tcpAddr, err)
@@ -78,7 +84,7 @@ func runIPCClient(socket, tcpAddr, script string) error {
 		}
 		switch cmd {
 		case "init":
-			res, rpcErr := client.Call(ipc.MethodInitialize, ipc.InitializeParams{Protocol: ipc.ProtocolVersion, Client: "ipc-client"})
+			res, rpcErr := client.Call(ipc.MethodInitialize, ipc.InitializeParams{Protocol: ipc.ProtocolVersion, Client: "ipc-client", Token: authToken})
 			report(res, rpcErr, &failed)
 		case "list":
 			res, rpcErr := client.Call(ipc.MethodSessionList, map[string]any{})

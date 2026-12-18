@@ -6,6 +6,7 @@ package ipc
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"sync"
@@ -16,6 +17,10 @@ import (
 type InitializeParams struct {
 	Protocol int    `json:"protocol"`
 	Client   string `json:"client,omitempty"`
+	// Token authenticates raw-TCP clients against the persisted omni token.
+	// HTTP clients authenticate at the middleware instead (token is stripped
+	// into a header/cookie there); stdio/in-process do not require it.
+	Token string `json:"token,omitempty"`
 }
 
 type InitializeResult struct {
@@ -156,10 +161,22 @@ type Server struct {
 	// to a buffer — the HTTP transport's request/response bridge.
 	respCapture func([]byte)
 	h           Handler
+	// authToken, when non-empty, requires the first request on this
+	// connection to be initialize carrying the matching token. Used by the
+	// raw TCP transport, where HTTP middleware is not in the path.
+	authToken string
 }
 
 func NewServer(w io.Writer, h Handler) *Server {
 	return &Server{w: w, h: h}
+}
+
+// RequireToken makes a line-oriented Server refuse all requests until a
+// successful initialize carrying token arrives. Invalid attempts terminate
+// the connection. Tokens are compared in constant time.
+func (s *Server) RequireToken(token string) *Server {
+	s.authToken = token
+	return s
 }
 
 // write serializes one framed message out. With respCapture set, responses
@@ -181,6 +198,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) {
 	s.h.Attach(s)
 	defer s.h.Detach(s)
 	reader := NewReader(r)
+	authed := s.authToken == ""
 	for {
 		line, err := reader.Next()
 		if err != nil {
@@ -199,6 +217,18 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) {
 		if len(req.ID) == 0 || string(req.ID) == "null" {
 			// client→server notifications are not defined in v1; ignore
 			continue
+		}
+		if !authed {
+			var p InitializeParams
+			if req.Method != MethodInitialize || json.Unmarshal(req.Params, &p) != nil ||
+				len(p.Token) != len(s.authToken) ||
+				subtle.ConstantTimeCompare([]byte(p.Token), []byte(s.authToken)) != 1 {
+				// Close after the failure: do not allow token probing/pipelining
+				// on an unauthenticated connection.
+				s.tryWrite(encodeError(req.ID, &RPCError{Code: CodeServerError, Message: "unauthorized: initialize with the omni token (omni-tui/ipc-client read ~/.omni-harness/http-token or OMNI_TOKEN automatically)"}))
+				return
+			}
+			authed = true
 		}
 		go s.dispatch(req)
 	}
@@ -288,7 +318,7 @@ func (s *Server) dispatch(req *Request) {
 				// Broadcast when the handler can (all attached clients —
 				// SSE connections in HTTP mode); else fall back to this
 				// connection only (line transports).
-				outcome := TurnOutcome{Reason: "error", Error: rpcErr.Message}
+				outcome := TurnOutcome{Reason: "error", Error: rpcErr.Message, SessionID: p.SessionID}
 				if bc, ok := s.h.(interface{ Broadcast(string, any) }); ok {
 					bc.Broadcast(NotifyTurnComplete, outcome)
 					return
@@ -350,6 +380,12 @@ func (s *Server) dispatch(req *Request) {
 			return
 		}
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "workspace.list not supported by this handler"})
+	case "ui.catalog":
+		if info, ok := s.h.(interface{ UIToolsInfo() UIToolsPayload }); ok {
+			respond(info.UIToolsInfo(), nil)
+			return
+		}
+		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "ui.catalog not supported by this handler"})
 	case "workspace.switch":
 		var p struct {
 			Name string `json:"name"`
@@ -604,16 +640,18 @@ func (s *Server) dispatch(req *Request) {
 		respond(nil, &RPCError{Code: CodeMethodNotFound, Message: "agent.start not supported by this handler"})
 	case "agent.spawn":
 		var p struct {
-			Text string `json:"text"`
+			Text      string `json:"text"`
+			Preset    string `json:"preset,omitempty"`
+			Reasoning string `json:"reasoning,omitempty"`
 		}
 		if json.Unmarshal(req.Params, &p) != nil {
 			respond(nil, &RPCError{Code: CodeInvalidParams, Message: "text required"})
 			return
 		}
 		if hs, ok := s.h.(interface {
-			AgentSpawn(string) (AgentStartResult, *RPCError)
+			AgentSpawn(string, string, string) (AgentStartResult, *RPCError)
 		}); ok {
-			res, rpcErr := hs.AgentSpawn(p.Text)
+			res, rpcErr := hs.AgentSpawn(p.Text, p.Preset, p.Reasoning)
 			respond(res, rpcErr)
 			return
 		}
@@ -705,6 +743,7 @@ type WorkspaceSwitchResult struct {
 type UIMCPServerDetail struct {
 	Name     string `json:"name"`
 	Command  string `json:"command"`
+	URL      string `json:"url,omitempty"`
 	Tools    int    `json:"tools"`
 	Sampling bool   `json:"sampling"`
 }
@@ -820,5 +859,10 @@ func (s *Server) Emit(method string, params any) {
 	if err != nil {
 		return
 	}
-	_ = s.write(b)
+	// Notifications are not request/response payloads: bypass respCapture so
+	// an asynchronous rejection goroutine never appends to the HTTP bridge's
+	// response buffer after that response has been returned.
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_ = WriteMessage(s.w, b)
 }

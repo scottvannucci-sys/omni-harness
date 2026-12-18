@@ -1,6 +1,6 @@
 # omni-harness — Architecture
 
-Status: draft v1 (planning phase). Changes go through docs/DECISIONS.md.
+Status: architecture overview; sections 3–5 describe the v0.x planning baseline, while the shipped v1.1 transport also includes authenticated HTTP POST `/rpc` + SSE `/events`, multi-session turns/workspaces, skills, MCP, board workers, and durable teammates. Changes go through docs/DECISIONS.md.
 
 ## 1. Layer model
 

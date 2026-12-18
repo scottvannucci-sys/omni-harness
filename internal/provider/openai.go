@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -222,6 +223,13 @@ func (o *OpenAI) endpoint() string {
 // Returns the message content; reasoning-only or length-cut replies surface
 // as errors so callers can fall back.
 func (o *OpenAI) CompleteRaw(ctx context.Context, system, user string) (string, error) {
+	res, err := o.CompleteRawWithUsage(ctx, system, user)
+	return res.Text, err
+}
+
+// CompleteRawWithUsage is CompleteRaw plus provider-reported token usage.
+func (o *OpenAI) CompleteRawWithUsage(ctx context.Context, system, user string) (RawCompletion, error) {
+	var zero RawCompletion
 	payload, err := json.Marshal(chatRequest{
 		Model: o.cfg.Model,
 		Messages: []wireMsg{
@@ -231,16 +239,16 @@ func (o *OpenAI) CompleteRaw(ctx context.Context, system, user string) (string, 
 		MaxTokens: o.cfg.MaxTokens,
 	})
 	if err != nil {
-		return "", guidanceErr("internal: could not encode request: %v", err)
+		return zero, guidanceErr("internal: could not encode request: %v", err)
 	}
 	resp, err := o.postWithRetry(ctx, payload)
 	if err != nil {
-		return "", err
+		return zero, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", guidanceErr("reading the summarizer response failed: %v", err)
+		return zero, guidanceErr("reading the summarizer response failed: %v", err)
 	}
 	var out struct {
 		Choices []struct {
@@ -250,20 +258,31 @@ func (o *OpenAI) CompleteRaw(ctx context.Context, system, user string) (string, 
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
+		Usage *struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return "", guidanceErr("could not parse the summarizer response: %v", err)
+		return zero, guidanceErr("could not parse the summarizer response: %v", err)
 	}
 	if len(out.Choices) == 0 {
-		return "", guidanceErr("summarizer response contained no choices")
+		return zero, guidanceErr("summarizer response contained no choices")
 	}
 	content := strings.TrimSpace(out.Choices[0].Message.Content)
+	if out.Choices[0].FinishReason == "length" {
+		return zero, guidanceErr("summarizer response was cut off at the token limit (finish_reason length)")
+	}
 	if content == "" {
 		// reasoning models can spend the whole budget thinking; treat an
 		// empty answer as a failure so the caller falls back
-		return "", guidanceErr("summarizer produced no content (finish_reason %s) — reasoning consumed the token budget", out.Choices[0].FinishReason)
+		return zero, guidanceErr("summarizer produced no content (finish_reason %s) — reasoning consumed the token budget", out.Choices[0].FinishReason)
 	}
-	return content, nil
+	res := RawCompletion{Text: content}
+	if out.Usage != nil {
+		res.InputTokens, res.OutputTokens = out.Usage.PromptTokens, out.Usage.CompletionTokens
+	}
+	return res, nil
 }
 
 // postWithRetry sends the request, retrying 429/5xx 3x with exponential
@@ -346,7 +365,14 @@ func (o *OpenAI) parse(ctx context.Context, resp *http.Response, events chan<- E
 		}
 		doneSent = true
 		var tcs []ToolCall
-		for i := 0; i < len(calls); i++ { // deterministic order by index
+		indices := make([]int, 0, len(calls))
+		for i, a := range calls {
+			if a != nil {
+				indices = append(indices, i)
+			}
+		}
+		sort.Ints(indices)
+		for _, i := range indices { // deterministic order by index; tolerate sparse indices
 			a := calls[i]
 			raw := a.args.String()
 			tc := ToolCall{ID: a.id, Name: a.name}
@@ -423,17 +449,20 @@ func (o *OpenAI) parse(ctx context.Context, resp *http.Response, events chan<- E
 		}
 	}
 
-	if err := scanner.Err(); err != nil && ctx.Err() == nil {
-		// Connection dropped mid-stream: surface as cut-stream unless we can finish.
+	if ctx.Err() != nil {
+		return
+	}
+	if err := scanner.Err(); err != nil {
+		// A transport error before a finish_reason/[DONE] is always a cut
+		// stream — even when tool-call fragments were already accumulated.
 		if !sawFinish && !doneSent {
 			send(Event{Kind: EventError, Err: fmt.Errorf("%w: %v", ErrCutStream, err)})
 			return
 		}
 	}
-	if ctx.Err() != nil {
-		return
-	}
-	if !sawFinish && !doneSent && len(calls) == 0 {
+	// Clean EOF without any terminal marker is also a cut, regardless of
+	// whether content or only tool-call argument fragments arrived.
+	if !sawFinish && !doneSent {
 		send(Event{Kind: EventError, Err: fmt.Errorf("%w: connection closed without a finish reason", ErrCutStream)})
 		return
 	}

@@ -42,7 +42,11 @@ func (e *Engine) RunSubtask(ctx stdctx.Context, task string, maxSteps int) (stri
 	reg := tools.NewRegistry(tools.NewEnv(e.Tools.Env().WorkDir, e.Cfg.MaxToolOutputBytes))
 	reg.Env().SetDenyList(e.Tools.Env().DenyList())
 	for _, d := range e.Tools.Definitions() {
-		if d.Name == "task" {
+		// No further delegation from a task child: the synchronous `task`
+		// tool and the serve-side detached/teammate tools are all removed.
+		// `load_skill` is re-created below against the child's skill store.
+		switch d.Name {
+		case "task", "spawn_agent", "send_agent", "load_skill":
 			continue
 		}
 		t, ok := e.Tools.Get(d.Name)
@@ -59,16 +63,35 @@ func (e *Engine) RunSubtask(ctx stdctx.Context, task string, maxSteps int) (stri
 		}
 	}
 
+	approver := e.approver
+	if approver != nil {
+		// The child's transcript has its own ID, but only the parent is
+		// registered with serve/UI approvers. Route the human decision under
+		// the parent session so approval-required calls remain reachable.
+		approver = childApprover{parent: e.approver, parentSessionID: sessionIDFromContext(ctx), childSessionID: "pending"}
+	}
+	reg.Env().SetAllowList(e.Tools.Env().AllowList())
+	sbOn, sbMem := e.Tools.Env().Sandbox()
+	reg.Env().SetSandbox(sbOn, sbMem)
 	child := &Engine{
 		Provider: e.Provider,
 		Tools:    reg,
-		Cfg:      Config{MaxSteps: maxSteps, MaxToolOutputBytes: e.Cfg.MaxToolOutputBytes},
+		Cfg: Config{
+			MaxSteps:             maxSteps,
+			MaxToolOutputBytes:   e.Cfg.MaxToolOutputBytes,
+			ReviewEdits:          e.Cfg.ReviewEdits,
+			DefaultAllowReadonly: e.Cfg.DefaultAllowReadonly,
+			MaxTurnTokens:        e.Cfg.MaxTurnTokens,
+		},
 		// L stays nil: the child runs silently; its transcript tells the story
 		windowTokens:  e.windowTokens,
 		reserveOutput: e.reserveOutput,
 		summarizer:    e.summarizer,
-		approver:      e.approver, // approvals remain human-gated
-		cal:           e.cal,      // pointer: calibration shared, not copied
+		approver:      approver, // approvals remain human-gated
+		skillStore:    e.skillStore,
+		instructions:  e.instructions,
+		events:        e.events,
+		cal:           e.cal, // pointer: calibration shared, not copied
 	}
 
 	var sess *session.Session
@@ -82,16 +105,26 @@ func (e *Engine) RunSubtask(ctx stdctx.Context, task string, maxSteps int) (stri
 	} else {
 		sess = session.NewMemory()
 	}
+	if ca, ok := approver.(childApprover); ok {
+		ca.childSessionID = sess.ID
+		child.approver = ca
+	}
 
 	start := time.Now()
 	err := child.Run(ctx, sess, task)
 	dur := time.Since(start).Round(time.Millisecond)
+	// Task children are internal parallel work on behalf of the parent and
+	// have no serveSession-level accounting wrapper, so report the child's
+	// model usage through the parent engine's auxiliary usage hook.
+	childIn, childOut := sess.Totals()
+	e.ReportUsage(childIn, childOut)
 
 	// final assistant text = the result; failures return guidance
 	var answer string
-	for i := len(sess.Messages) - 1; i >= 0; i-- {
-		if sess.Messages[i].Role == "assistant" {
-			answer = sess.Messages[i].Content
+	msgs := sess.SnapshotMessages()
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" {
+			answer = msgs[i].Content
 			break
 		}
 	}
@@ -99,7 +132,7 @@ func (e *Engine) RunSubtask(ctx stdctx.Context, task string, maxSteps int) (stri
 	switch {
 	case err == nil:
 		return fmt.Sprintf("[sub-agent result, %d steps, %s]\n%s",
-			len(sess.Messages)-1, dur, strings.TrimSpace(answer)), nil
+			len(msgs)-1, dur, strings.TrimSpace(answer)), nil
 	case err == ErrMaxSteps:
 		if answer != "" {
 			return fmt.Sprintf("[sub-agent hit its step budget; partial result below]\n%s", strings.TrimSpace(answer)), nil
@@ -108,4 +141,39 @@ func (e *Engine) RunSubtask(ctx stdctx.Context, task string, maxSteps int) (stri
 	default:
 		return "", fmt.Errorf("%v", err)
 	}
+}
+
+// childApprover keeps a task sub-agent's approvals human-gated through the
+// parent's approver. If the child was started outside a session (unit tests
+// calling RunSubtask directly), it leaves the request unchanged.
+type childApprover struct {
+	parent          Approver
+	parentSessionID string
+	childSessionID  string
+}
+
+func (a childApprover) RequestApproval(ctx stdctx.Context, req ApprovalRequest) (Decision, error) {
+	if a.parent == nil {
+		return "", fmt.Errorf("no approver available")
+	}
+	childID := a.childSessionID
+	if childID == "pending" {
+		childID = req.SessionID
+	}
+	if a.parentSessionID != "" {
+		req.SessionID = a.parentSessionID
+	}
+	// Preserve the origin in the human-visible summary without changing the
+	// routing contract (serve resolves approvals by SessionID).
+	if childID != "" && a.parentSessionID != "" {
+		req.Summary = "[sub-agent " + shortSubID(childID) + "] " + req.Summary
+	}
+	return a.parent.RequestApproval(ctx, req)
+}
+
+func shortSubID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }

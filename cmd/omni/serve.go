@@ -10,6 +10,7 @@ import (
 	stdctx "context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -85,6 +86,7 @@ type serveSession struct {
 	// responses race with turn cancellation
 	approvalPending bool
 	approvalChan    chan engine.Decision
+	approvalReq     engine.ApprovalRequest // full details for reconnect rebroadcast
 }
 
 func newServeHandler(c cfg) (*serveHandler, error) {
@@ -97,6 +99,9 @@ func newServeHandler(c cfg) (*serveHandler, error) {
 		return nil, err
 	}
 	def := &wsState{name: "default", path: workDir, sessionsDir: c.sessionsDir, engine: eng, open: map[string]*serveSession{}, spend: spend.New(spend.Path(workDir))}
+	// Summaries, task children, and MCP-sampling calls all charge the same
+	// workspace daily tracker as interactive turns.
+	def.engine.SetUsageHook(func(in, out int) { def.spend.Add(in + out) })
 	h := &serveHandler{
 		cfg:    c,
 		ws:     map[string]*wsState{"default": def},
@@ -164,7 +169,7 @@ func (h *serveHandler) ensureWorkspace(name string) (*wsState, error) {
 		h.maybeDispatch()
 	})
 	eng.Tools.Env().SetAgentSpawner(func(task string) (string, error) {
-		sid, rpcErr := h.spawnDetached(task, "model-spawned", "")
+		sid, rpcErr := h.spawnDetached(task, "model-spawned", "", "")
 		if rpcErr != nil {
 			return "", fmt.Errorf("%s", rpcErr.Message)
 		}
@@ -203,6 +208,7 @@ func (h *serveHandler) ensureWorkspace(name string) (*wsState, error) {
 		open:        map[string]*serveSession{},
 		spend:       spend.New(spend.Path(path)),
 	}
+	eng.SetUsageHook(func(in, out int) { ws.spend.Add(in + out) })
 	h.mu.Lock()
 	if existing := h.ws[name]; existing != nil { // raced with a parallel switch
 		h.mu.Unlock()
@@ -224,10 +230,9 @@ func (h *serveHandler) configuredProjects() []string {
 
 // WorkspaceList reports the configured workspaces (optional capability).
 func (h *serveHandler) WorkspaceList() ipc.WorkspaceListResult {
-	out := []ipc.WorkspaceInfo{{
-		Name: "default",
-		Path: h.activeWS().path,
-	}}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := []ipc.WorkspaceInfo{{Name: "default", Path: h.ws["default"].path}}
 	for name, path := range h.cfg.projects {
 		out = append(out, ipc.WorkspaceInfo{Name: name, Path: path})
 	}
@@ -280,14 +285,11 @@ func (h *serveHandler) RequestApproval(ctx stdctx.Context, req engine.ApprovalRe
 	ch := make(chan engine.Decision, 1)
 	st.approvalChan = ch
 	st.approvalPending = true
+	st.approvalReq = req
 	es := append([]ipc.Emitter(nil), h.emitters...)
 	h.mu.Unlock()
 
-	params := map[string]any{"tool": req.Tool, "summary": req.Summary, "sessionId": req.SessionID}
-	if req.Diff != "" {
-		params["path"] = req.Path
-		params["diff"] = req.Diff
-	}
+	params := approvalParams(req)
 	for _, e := range es {
 		e.Emit(ipc.NotifyApprovalRequest, params)
 	}
@@ -304,11 +306,23 @@ func (h *serveHandler) RequestApproval(ctx stdctx.Context, req engine.ApprovalRe
 			if st := h.ws[wsName].open[req.SessionID]; st != nil {
 				st.approvalChan = nil
 				st.approvalPending = false
+				st.approvalReq = engine.ApprovalRequest{}
 			}
 		}
 		h.mu.Unlock()
 		return "", ctx.Err()
 	}
+}
+
+// approvalParams is the wire form of a pending approval request. Reconnect
+// re-emits these full details (tool/summary/path/diff), not just a status.
+func approvalParams(req engine.ApprovalRequest) map[string]any {
+	p := map[string]any{"tool": req.Tool, "summary": req.Summary, "sessionId": req.SessionID}
+	if req.Diff != "" {
+		p["path"] = req.Path
+		p["diff"] = req.Diff
+	}
+	return p
 }
 
 // serveListener is a turn-local listener tagged with its session id, so
@@ -428,16 +442,28 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 	if err != nil {
 		return ipc.SessionResumeResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: err.Error()}
 	}
-	// lock discipline: explicit sections, never nested (DECISIONS #21).
+	// Reconnecting to an already-open session must KEEP the live object.
+	// Loading a fresh copy from disk and assigning it over st.sess left the
+	// running turn appending to the old object while later turns resumed
+	// from a stale snapshot.
 	h.mu.Lock()
-	st := ws.open[id]
-	pending := st != nil && st.approvalPending
+	if st := ws.open[id]; st != nil {
+		h.activeSess = id
+		snap := h.snapshotLocked(st.sess)
+		pending := st.approvalPending
+		pendingReq := st.approvalReq
+		h.mu.Unlock()
+		if pending {
+			if pendingReq.Tool != "" {
+				h.emitTurn(id, ipc.NotifyApprovalRequest, approvalParams(pendingReq))
+			} else {
+				h.emitTurn(id, ipc.NotifyApprovalRequest, map[string]string{"status": "pending"})
+			}
+		}
+		return ipc.SessionResumeResult{SessionID: id, Snapshot: snap}, nil
+	}
 	h.mu.Unlock()
 
-	if pending {
-		// outside the lock; broadcast reaches every attached client
-		h.emitTurn(id, ipc.NotifyApprovalRequest, map[string]string{"status": "pending"})
-	}
 	s, err := session.Load(path)
 	if err != nil {
 		return ipc.SessionResumeResult{}, rpcInternal(err)
@@ -446,14 +472,17 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 	h.mu.Lock()
 	existing, ok := ws.open[id]
 	if ok {
-		// already open: keep the live state (a running turn keeps running);
-		// just refresh the session object if the caller is reconnecting
-		existing.sess = s
-	} else {
-		ws.open[id] = &serveSession{sess: s}
+		// Raced with another resume while we were reading the file: discard
+		// our duplicate handle and keep the first live one.
+		h.activeSess = id
+		snap := h.snapshotLocked(existing.sess)
+		h.mu.Unlock()
+		_ = s.Close()
+		return ipc.SessionResumeResult{SessionID: id, Snapshot: snap}, nil
 	}
+	ws.open[id] = &serveSession{sess: s}
 	h.sid2ws[id] = ws.name
-	h.activeSess = id // the resumed session receives completion announcements
+	h.activeSess = id // actual tab activity for parent-routed completion announcements
 	snap := h.snapshotLocked(s)
 	h.mu.Unlock()
 	return ipc.SessionResumeResult{SessionID: s.ID, Snapshot: snap}, nil
@@ -492,22 +521,26 @@ func (h *serveHandler) SubmitTurn(p ipc.TurnSubmitParams) *ipc.RPCError {
 	st.activeKey = p.IdempotencyKey
 	st.activeRunning = true
 	st.turnStart = time.Now()
+	// Parent-routed agent completion announcements must follow the session
+	// that actually submits work, not whichever tab was last resumed.
+	h.activeSess = p.SessionID
 	sess, text := st.sess, p.Text
 	h.mu.Unlock()
 
 	// turns on different sessions run concurrently; each carries its own
 	// listener tagged with the session id; the thinking dropdown applies
 	// per turn via the provider's EffortProvider when supported
-	beforeIn, beforeOut := sess.TotalIn, sess.TotalOut
+	beforeIn, beforeOut := sess.Totals()
 	opts := engine.TurnOpts{ReasoningEffort: p.Reasoning}
 	runErr := ws.engine.RunTurn(opts, serveListener{h: h, sid: p.SessionID}, ctx, sess, text)
-	ws.spend.Add((sess.TotalIn - beforeIn) + (sess.TotalOut - beforeOut))
+	afterIn, afterOut := sess.Totals()
+	ws.spend.Add((afterIn - beforeIn) + (afterOut - beforeOut))
 
 	h.mu.Lock()
 	st.activeRunning = false
 	st.activeCancel = nil
 	dur := time.Since(st.turnStart).Milliseconds()
-	in, out := sess.TotalIn, sess.TotalOut
+	in, out := sess.Totals()
 	h.mu.Unlock()
 
 	outcome := ipc.TurnOutcome{DurationMS: dur, TokensIn: in, TokensOut: out, SessionID: p.SessionID}
@@ -545,6 +578,7 @@ func (h *serveHandler) Interrupt() (bool, *ipc.RPCError) {
 			if st.approvalPending {
 				st.approvalPending = false
 				st.approvalChan = nil
+				st.approvalReq = engine.ApprovalRequest{}
 			}
 		}
 	}
@@ -576,6 +610,7 @@ func (h *serveHandler) InterruptSession(id string) (bool, *ipc.RPCError) {
 		ch = st.approvalChan
 		st.approvalPending = false
 		st.approvalChan = nil
+		st.approvalReq = engine.ApprovalRequest{}
 	}
 	h.mu.Unlock()
 	if !running && ch == nil {
@@ -602,6 +637,7 @@ func (h *serveHandler) ApprovalRespond(decision string) (bool, *ipc.RPCError) {
 				ch = st.approvalChan
 				st.approvalPending = false
 				st.approvalChan = nil
+				st.approvalReq = engine.ApprovalRequest{}
 				break
 			}
 		}
@@ -628,6 +664,7 @@ func (h *serveHandler) ApprovalRespondSession(id, decision string) (bool, *ipc.R
 	ch := st.approvalChan
 	st.approvalPending = false
 	st.approvalChan = nil
+	st.approvalReq = engine.ApprovalRequest{}
 	h.mu.Unlock()
 	return deliverDecision(ch, decision), nil
 }
@@ -651,7 +688,22 @@ func deliverDecision(ch chan engine.Decision, decision string) bool {
 // and the configured projects/workspaces.
 func (h *serveHandler) UIToolsInfo() ipc.UIToolsPayload {
 	payload := ipc.UIToolsPayload{Tools: []ipc.UITool{}, MCP: []ipc.UIMCPServer{}, Projects: []ipc.UIProject{}}
-	active := h.activeWS()
+	h.mu.Lock()
+	activeName := h.active
+	active := h.ws[activeName]
+	defaultPath := h.ws["default"].path
+	projects := make(map[string]string, len(h.cfg.projects))
+	for k, v := range h.cfg.projects {
+		projects[k] = v
+	}
+	mcpServers := make(map[string]mcpServerConfig, len(h.cfg.mcpServers))
+	for k, v := range h.cfg.mcpServers {
+		mcpServers[k] = v
+	}
+	h.mu.Unlock()
+	if active == nil {
+		return payload
+	}
 	for _, def := range active.engine.Tools.Definitions() {
 		perm := "approval-required"
 		tool, ok := active.engine.Tools.Get(def.Name)
@@ -665,7 +717,7 @@ func (h *serveHandler) UIToolsInfo() ipc.UIToolsPayload {
 		}
 		payload.Tools = append(payload.Tools, entry)
 	}
-	for name, sc := range h.cfg.mcpServers {
+	for name, sc := range mcpServers {
 		count := 0
 		for _, t := range payload.Tools {
 			if t.Server == name {
@@ -674,9 +726,9 @@ func (h *serveHandler) UIToolsInfo() ipc.UIToolsPayload {
 		}
 		payload.MCP = append(payload.MCP, ipc.UIMCPServer{Name: name, Tools: count, Sampling: sc.Sampling})
 	}
-	payload.Projects = append(payload.Projects, ipc.UIProject{Name: "default", Path: h.ws["default"].path, Active: h.active == "default"})
-	for name, path := range h.cfg.projects {
-		payload.Projects = append(payload.Projects, ipc.UIProject{Name: name, Path: path, Active: h.active == name})
+	payload.Projects = append(payload.Projects, ipc.UIProject{Name: "default", Path: defaultPath, Active: activeName == "default"})
+	for name, path := range projects {
+		payload.Projects = append(payload.Projects, ipc.UIProject{Name: name, Path: path, Active: activeName == name})
 	}
 	return payload
 }
@@ -703,6 +755,26 @@ func (h *serveHandler) Drain(max time.Duration) {
 	}
 	// interrupt whatever is still running, then close all sessions
 	h.Interrupt()
+	// Cancellation is observed at the next stream/tool boundary. Give those
+	// goroutines a bounded moment to append their interrupted results before
+	// the session files are closed underneath them.
+	settle := time.Now().Add(2 * time.Second)
+	for time.Now().Before(settle) {
+		h.mu.Lock()
+		busy := false
+		for _, ws := range h.ws {
+			for _, st := range ws.open {
+				if st.activeRunning {
+					busy = true
+				}
+			}
+		}
+		h.mu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, ws := range h.ws {
@@ -856,18 +928,19 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 	workerModel := ""
 	modelWarning := ""
 	h.mu.Lock()
+	nc := h.cfg // local copy: a card directive must never rewrite server defaults
 	for _, n := range card.Notes {
 		if strings.HasPrefix(strings.TrimSpace(n), "model:") {
 			name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(n), "model:"))
 			if m, ok := h.cfg.modelProfiles[name]; ok {
 				workerModel = name
-				h.cfg.Backend, h.cfg.BaseURL, h.cfg.Model, h.cfg.APIKey = m.Backend, m.BaseURL, m.Model, m.APIKey
+				nc.Backend, nc.BaseURL, nc.Model, nc.APIKey = m.Backend, m.BaseURL, m.Model, m.APIKey
+				nc.APIKeyRef = m.APIKeyRef
 			} else {
 				modelWarning = name
 			}
 		}
 	}
-	nc := h.cfg
 	workerSteps := h.cfg.workerMaxSteps
 	workerTokens := h.cfg.workerMaxTurnTokens
 	h.mu.Unlock()
@@ -908,16 +981,18 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 	h.mu.Lock()
 	ws.open[s.ID] = &serveSession{sess: s, activeCancel: cancel, activeRunning: true, turnStart: time.Now()}
 	h.sid2ws[s.ID] = ws.name
+	parentSessionID := h.activeSess
 	h.mu.Unlock()
-	h.trackSpawnedFrom(s.ID, workerName, cardID, h.activeSess)
+	h.trackSpawnedFrom(s.ID, workerName, cardID, parentSessionID)
 
 	// worker turn: detached (returns immediately); notifications stream via
 	// the session-tagged broadcast, the board refreshes on card changes
 	ws.engine.Events().Worker(cardID, s.ID, workerName, "spawned")
-	beforeIn, beforeOut := s.TotalIn, s.TotalOut
+	beforeIn, beforeOut := s.Totals()
 	go func() {
 		runErr := ws.engine.RunTurn(opts, serveListener{h: h, sid: s.ID}, ctx, s, prompt)
-		ws.spend.Add((s.TotalIn - beforeIn) + (s.TotalOut - beforeOut))
+		afterIn, afterOut := s.Totals()
+		ws.spend.Add((afterIn - beforeIn) + (afterOut - beforeOut))
 		h.mu.Lock()
 		if st := ws.open[s.ID]; st != nil {
 			st.activeRunning = false
@@ -929,6 +1004,15 @@ func (h *serveHandler) startWorker(cardID string) (ipc.AgentStartResult, *ipc.RP
 		switch {
 		case runErr == nil:
 			outcome.Reason = "done"
+			// Do not leave finished work looking like a live claim until the
+			// reaper requeues it. If the model forgot board_move, park its
+			// still-owned card in review for the human.
+			for _, c := range b.Cards() {
+				if c.ID == cardID && c.Agent == workerName && c.Column == "in-progress" {
+					_ = b.Move(cardID, "review")
+					_ = b.Note(cardID, fmt.Sprintf("%s finished its turn; auto-parked in review by the harness", workerName))
+				}
+			}
 		case errors.Is(runErr, engine.ErrInterrupted):
 			outcome.Reason = "interrupted"
 		case errors.Is(runErr, engine.ErrMaxSteps):
@@ -1040,12 +1124,12 @@ func (h *serveHandler) maybeDispatch() {
 // AgentSpawn spins up a sub-agent from the GUI: a detached session running
 // the given task, no board card involved. Same slot cap, spend cap, and
 // session-routed notifications as board workers (v1.1).
-func (h *serveHandler) AgentSpawn(text string) (ipc.AgentStartResult, *ipc.RPCError) {
+func (h *serveHandler) AgentSpawn(text, preset, reasoning string) (ipc.AgentStartResult, *ipc.RPCError) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return ipc.AgentStartResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "task text is required — type what the agent should do, then press spawn"}
 	}
-	sid, rpcErr := h.spawnDetached(text, "agent", "")
+	sid, rpcErr := h.spawnDetached(text, "agent", preset, reasoning)
 	if rpcErr != nil {
 		return ipc.AgentStartResult{}, rpcErr
 	}
@@ -1095,12 +1179,11 @@ func (h *serveHandler) SpawnTeammate(name, task string) (ipc.AgentStartResult, *
 
 	// the FIRST task mentions its name so the agent knows its identity
 	fullTask := fmt.Sprintf("You are a persistent teammate named %q. %s", name, task)
-	sid, rpcErr := h.spawnDetached(fullTask, "teammate:"+name, "")
+	sid, rpcErr := h.spawnDetached(fullTask, "teammate:"+name, "", "")
 	if rpcErr != nil {
 		return ipc.AgentStartResult{}, rpcErr
 	}
 	h.registerTeammate(name, sid, "gui")
-	h.trackSpawnedFrom(sid, "teammate:"+name, "", h.activeSess) // agent_result + completion routing
 	h.emitTurn("", ipc.NotifyTeammates, map[string]any{})
 	return ipc.AgentStartResult{SessionID: sid, Name: name}, nil
 }
@@ -1153,13 +1236,18 @@ func (h *serveHandler) SendTeammate(name, message string) (bool, *ipc.RPCError) 
 	st.turnStart = time.Now()
 	sess, sid := st.sess, st.sess.ID
 	tm.LastSend = time.Now()
+	beforeIn, beforeOut := sess.Totals()
 	h.mu.Unlock()
 
 	// the RPC returns immediately; the follow-up turn runs detached (same
 	// grammar as spawns — a send must never block the caller)
 	go func() {
 		runErr := ws.engine.RunTurn(engine.TurnOpts{}, serveListener{h: h, sid: sid}, ctx, sess, message)
-		ws.spend.Add(sess.TotalIn + sess.TotalOut)
+		// Turn totals are cumulative for the whole session. Charge only the
+		// delta this follow-up added; adding TotalIn+TotalOut again charged
+		// every earlier turn on every follow-up and prematurely hit the cap.
+		afterIn, afterOut := sess.Totals()
+		ws.spend.Add((afterIn - beforeIn) + (afterOut - beforeOut))
 		h.mu.Lock()
 		st.activeRunning = false
 		st.activeCancel = nil
@@ -1180,6 +1268,7 @@ func (h *serveHandler) SendTeammate(name, message string) (bool, *ipc.RPCError) 
 		}
 		ws.engine.Events().Worker("-", sid, "teammate:"+name, "ended:"+outcome.Reason)
 		h.emitTurn(sid, ipc.NotifyTurnComplete, outcome)
+		h.emitTurn("", ipc.NotifyTeammates, map[string]any{}) // refresh live running dots
 		h.notifyBoardChanged()
 	}()
 	return true, nil
@@ -1207,9 +1296,9 @@ func (h *serveHandler) TeammateList() ipc.TeammatesResult {
 // detached turn. label names the spawner in the event log. preset names a
 // configured agent preset ("") — its model profile and thinking effort are
 // applied per turn without touching the workspace default.
-func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.RPCError) {
+func (h *serveHandler) spawnDetached(text, label, preset, reasoning string) (string, *ipc.RPCError) {
 	ws := h.activeWS()
-	opts := engine.TurnOpts{}
+	opts := engine.TurnOpts{ReasoningEffort: reasoning}
 	if preset != "" {
 		h.mu.Lock()
 		p, ok := h.cfg.agentPresets[preset]
@@ -1217,7 +1306,9 @@ func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.R
 		if !ok {
 			return "", &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "unknown agent preset " + preset}
 		}
-		opts.ReasoningEffort = p.Effort
+		if p.Effort != "" {
+			opts.ReasoningEffort = p.Effort // preset overrides the dropdown when it specifies one
+		}
 		if p.Model != "" {
 			h.mu.Lock()
 			m, known := h.cfg.modelProfiles[p.Model]
@@ -1261,13 +1352,16 @@ func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.R
 	ctx, cancel := stdctx.WithCancel(stdctx.Background())
 	ws.open[s.ID] = &serveSession{sess: s, activeCancel: cancel, activeRunning: true, turnStart: time.Now()}
 	h.sid2ws[s.ID] = ws.name
+	parentID := h.activeSess
 	h.mu.Unlock()
-	h.trackSpawnedFrom(s.ID, label, "", h.activeSess) // parent recorded for completion routing
-	parentSession := h.activeParentSession()          // announcements land here
+	h.trackSpawnedFrom(s.ID, label, "", parentID) // parent recorded for completion routing
+	parentSession := h.sessionByID(parentID)      // announcements land in the recorded parent
 	ws.engine.Events().Worker("-", s.ID, label, "spawned")
+	beforeIn, beforeOut := s.Totals()
 	go func() {
 		runErr := ws.engine.RunTurn(opts, serveListener{h: h, sid: s.ID}, ctx, s, text)
-		ws.spend.Add(s.TotalIn + s.TotalOut)
+		afterIn, afterOut := s.Totals()
+		ws.spend.Add((afterIn - beforeIn) + (afterOut - beforeOut))
 		h.mu.Lock()
 		if st := ws.open[s.ID]; st != nil {
 			st.activeRunning = false
@@ -1294,9 +1388,32 @@ func (h *serveHandler) spawnDetached(text, label, preset string) (string, *ipc.R
 		// delegation feedback: announce INTO the recorded spawning session
 		// (registry-backed routing, not the active-session heuristic)
 		h.injectCompletionBySession(parentSession, s.ID, outcome)
+		if strings.HasPrefix(label, "teammate:") {
+			h.emitTurn("", ipc.NotifyTeammates, map[string]any{}) // spawn-turn finished: refresh dot
+		}
 		h.maybeDispatch()
 	}()
 	return s.ID, nil
+}
+
+// sessionByID returns the live session object for parent-routed completion
+// announcements, or nil if it is no longer open.
+func (h *serveHandler) sessionByID(id string) *session.Session {
+	if id == "" {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	name, ok := h.sid2ws[id]
+	if !ok {
+		return nil
+	}
+	if ws := h.ws[name]; ws != nil {
+		if st := ws.open[id]; st != nil {
+			return st.sess
+		}
+	}
+	return nil
 }
 
 // activeParentSession returns the session the user last interacted with
@@ -1436,26 +1553,46 @@ func (h *serveHandler) agentResult(sidOrName string) (*AgentResultData, error) {
 	h.mu.Lock()
 	st := ws.open[sid]
 	status := "done"
+	var liveMsgs []provider.Message
+	var liveIn, liveOut int
 	if st == nil {
 		status = "exited"
-	} else if st.activeRunning {
-		status = "running"
+	} else {
+		if st.activeRunning {
+			status = "running"
+		}
+		liveMsgs = st.sess.SnapshotMessages()
+		liveIn, liveOut = st.sess.Totals()
 	}
 	h.mu.Unlock()
 
-	path, err := sessionIDArg(ws.sessionsDir, sid)
-	if err != nil {
-		return nil, err
+	var (
+		msgs     []provider.Message
+		totalIn  int
+		totalOut int
+	)
+	if st != nil {
+		// Prefer the live, synchronized in-memory transcript while the agent
+		// is running or open; reading the append-only file concurrently can
+		// observe an in-flight line.
+		msgs, totalIn, totalOut = liveMsgs, liveIn, liveOut
+	} else {
+		path, err := sessionIDArg(ws.sessionsDir, sid)
+		if err != nil {
+			return nil, err
+		}
+		trans, err := session.Load(path)
+		if err != nil {
+			return nil, fmt.Errorf("could not load the transcript of %s: %v", sid, err)
+		}
+		defer trans.Close()
+		msgs = trans.SnapshotMessages()
+		totalIn, totalOut = trans.Totals()
 	}
-	trans, err := session.Load(path)
-	if err != nil {
-		return nil, fmt.Errorf("could not load the transcript of %s: %v", sid, err)
-	}
-	defer trans.Close()
 
 	out := &AgentResultData{SessionID: sid, Status: status}
-	out.TokensIn, out.TokensOut = trans.TotalIn, trans.TotalOut
-	for _, m := range trans.Messages {
+	out.TokensIn, out.TokensOut = totalIn, totalOut
+	for _, m := range msgs {
 		if m.Role == provider.RoleTool {
 			out.ToolCalls++
 			if m.Meta != nil && m.Meta.Denied {
@@ -1542,8 +1679,9 @@ func (h *serveHandler) emitTurn(sessionID, method string, params any) {
 func (h *serveHandler) Broadcast(method string, params any) { h.emitTurn("", method, params) }
 
 func (h *serveHandler) snapshotLocked(s *session.Session) ipc.Snapshot {
-	msgs := make([]ipc.SnapshotMessage, 0, len(s.Messages))
-	for _, m := range s.Messages {
+	raw := s.SnapshotMessages()
+	msgs := make([]ipc.SnapshotMessage, 0, len(raw))
+	for _, m := range raw {
 		content, capped := ipc.CapPreview(m.Content)
 		msgs = append(msgs, ipc.SnapshotMessage{
 			Role:      string(m.Role),
@@ -1553,7 +1691,8 @@ func (h *serveHandler) snapshotLocked(s *session.Session) ipc.Snapshot {
 			Summary:   m.Meta != nil && m.Meta.Summary,
 		})
 	}
-	return ipc.Snapshot{SessionID: s.ID, Model: h.info.Model, Messages: msgs, TotalIn: s.TotalIn, TotalOut: s.TotalOut}
+	totalIn, totalOut := s.Totals()
+	return ipc.Snapshot{SessionID: s.ID, Model: h.info.Model, Messages: msgs, TotalIn: totalIn, TotalOut: totalOut}
 }
 
 func rpcInternal(err error) *ipc.RPCError {
@@ -1582,25 +1721,31 @@ func httpTokenPath() (string, error) {
 	return filepath.Join(home, ".omni-harness", "http-token"), nil
 }
 
-// loadOrCreateToken returns the persisted HTTP token, creating it on first
-// use. Restarting serve reuses the token so saved browser cookies keep
-// working; a legacy cwd-relative token is adopted if present (migration).
+// httpTokenPathFn is a test seam for the persisted token location.
+var httpTokenPathFn = httpTokenPath
+
+// validOmniToken requires 24 random bytes hex-encoded (192 bits). Anything
+// else in the token file (including a workspace-planted weak value from an
+// old migration scheme) is rejected and rotated rather than trusted.
+func validOmniToken(t string) bool {
+	if len(t) != 48 {
+		return false
+	}
+	_, err := hex.DecodeString(t)
+	return err == nil
+}
+
+// loadOrCreateToken returns the persisted HTTP/TCP token, creating or rotating
+// it on first use. It deliberately does NOT adopt a cwd-relative
+// `.omni/http-token`: a workspace file is attacker-influenced input and must
+// never become the credential that unlocks the server.
 func loadOrCreateToken() (string, error) {
-	path, err := httpTokenPath()
+	path, err := httpTokenPathFn()
 	if err != nil {
 		return "", err
 	}
 	if b, err := os.ReadFile(path); err == nil {
-		if t := strings.TrimSpace(string(b)); t != "" {
-			return t, nil
-		}
-	}
-	// legacy location (pre-fix): adopt it so existing cookies keep working
-	if b, err := os.ReadFile(filepath.Join(".omni", "http-token")); err == nil {
-		if t := strings.TrimSpace(string(b)); t != "" {
-			if werr := os.MkdirAll(filepath.Dir(path), 0o755); werr == nil {
-				_ = os.WriteFile(path, []byte(t), 0o600)
-			}
+		if t := strings.TrimSpace(string(b)); validOmniToken(t) {
 			return t, nil
 		}
 	}
@@ -1620,19 +1765,33 @@ func loadOrCreateToken() (string, error) {
 	return token, nil
 }
 
-// authMiddleware gates every HTTP request on the token: cookie (set once via
-// ?token=), X-Omni-Token header, or one-time query parameter. Wrong or
-// missing → 401 with guidance.
-func authMiddleware(token string, next http.Handler) http.Handler {
+// authMiddleware gates every HTTP request on the token:
+//   - `/?token=<token>` is accepted only as a GET bootstrap, sets the
+//     HttpOnly/SameSite=Strict (and Secure under TLS) cookie, then redirects
+//     to `/` so the token is stripped from the address bar and subsequent
+//     requests never carry it in a URL.
+//   - X-Omni-Token header authenticates CLI clients on every request.
+//   - The cookie authenticates browser reads; unsafe methods additionally
+//     require the custom X-Omni-CSRF header and a same-origin Origin. That
+//     forces a CORS preflight cross-origin and blocks same-site cross-port
+//     forms/text-plain fetches from another local service.
+func authMiddleware(token string, tlsEnabled bool, next http.Handler) http.Handler {
 	check := func(got string) bool { return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1 }
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if q := r.URL.Query().Get("token"); q != "" {
-			if !check(q) {
+			if !check(q) || r.Method != http.MethodGet || r.URL.Path != "/" {
 				unauthorized(w)
 				return
 			}
-			http.SetCookie(w, &http.Cookie{Name: "omni_token", Value: token, Path: "/", MaxAge: 31536000, HttpOnly: true, SameSite: http.SameSiteLaxMode})
-			next.ServeHTTP(w, r) // cookie is now set for future visits
+			http.SetCookie(w, &http.Cookie{
+				Name: "omni_token", Value: token, Path: "/", MaxAge: 30 * 24 * 3600,
+				HttpOnly: true, Secure: tlsEnabled, SameSite: http.SameSiteStrictMode,
+			})
+			http.Redirect(w, r, "/", http.StatusFound) // strip token from URL/history
 			return
 		}
 		if check(r.Header.Get("X-Omni-Token")) {
@@ -1640,6 +1799,19 @@ func authMiddleware(token string, next http.Handler) http.Handler {
 			return
 		}
 		if c, err := r.Cookie("omni_token"); err == nil && check(c.Value) {
+			switch r.Method {
+			case http.MethodGet, http.MethodHead, http.MethodOptions:
+				// safe reads (HTML/SSE) allowed with cookie alone
+			default:
+				if r.Header.Get("X-Omni-CSRF") != "1" {
+					forbidden(w, "missing X-Omni-CSRF header on cookie-authenticated write — the GUI sends it automatically; CLI clients should send X-Omni-Token")
+					return
+				}
+				if origin := r.Header.Get("Origin"); origin != "" && !strings.EqualFold(origin, scheme+"://"+r.Host) {
+					forbidden(w, "cross-origin cookie-authenticated write refused")
+					return
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -1647,12 +1819,33 @@ func authMiddleware(token string, next http.Handler) http.Handler {
 	})
 }
 
+func forbidden(w http.ResponseWriter, why string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	fmt.Fprintln(w, "omni: forbidden — "+why)
+}
+
+// isLoopbackListenAddr reports whether addr explicitly binds loopback.
+// Empty/0.0.0.0/[::] wildcards and arbitrary hostnames are not loopback.
+func isLoopbackListenAddr(addr string) (bool, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false, fmt.Errorf("invalid listen address %q: %v", addr, err)
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if host == "localhost" {
+		return true, nil
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback(), nil
+}
+
 func unauthorized(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusUnauthorized)
 	fmt.Fprintln(w, "omni: unauthorized")
 	fmt.Fprintln(w, "open the URL printed at server startup WITH its ?token=... parameter once —")
-	fmt.Fprintln(w, "the browser then remembers the token via a cookie. CLI clients: send the X-Omni-Token header.")
+	fmt.Fprintln(w, "the server sets a cookie and redirects to a clean URL. CLI clients: send X-Omni-Token.")
 }
 
 // ---- commands ----
@@ -1668,8 +1861,13 @@ func serveCmd(args []string) error {
 	httpAddr := fs.String("http", "", "serve the web GUI + HTTP transport, e.g. 127.0.0.1:8460 (POST /rpc + SSE /events)")
 	model := fs.String("model", "", "override the model id")
 	pidfile := fs.String("pidfile", "", "write the process id to this file (service managers use it)")
+	tlsCert := fs.String("tls-cert", "", "PEM certificate for --http (required for non-loopback binds)")
+	tlsKey := fs.String("tls-key", "", "PEM private key for --http (required with --tls-cert)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		return fmt.Errorf("--tls-cert and --tls-key must be provided together")
 	}
 	if *pidfile != "" {
 		if err := os.WriteFile(*pidfile, []byte(fmt.Sprintf("%d", os.Getpid())), 0o644); err != nil {
@@ -1705,7 +1903,7 @@ func serveCmd(args []string) error {
 	// caps and session-routed notifications as GUI spawns; agent_result
 	// reads their transcripts back
 	h.activeWS().engine.Tools.Env().SetAgentSpawner(func(task string) (string, error) {
-		sid, rpcErr := h.spawnDetached(task, "model-spawned", "")
+		sid, rpcErr := h.spawnDetached(task, "model-spawned", "", "")
 		if rpcErr != nil {
 			return "", fmt.Errorf("%s", rpcErr.Message)
 		}
@@ -1752,57 +1950,93 @@ func serveCmd(args []string) error {
 			h.maybeDispatch()
 		}
 	}()
-	// graceful shutdown: the first SIGINT starts the drain (wait up to 10s
-	// for running turns, then close sessions), a second forces immediate exit
-	ctx, stop := signal.NotifyContext(stdctx.Background(), os.Interrupt)
-	defer stop()
-	second := make(chan os.Signal, 1)
-	signal.Notify(second, os.Interrupt)
-	defer signal.Stop(second)
+	// Graceful shutdown: first Ctrl-C drains running turns (up to 10s) while
+	// the listener stays up so UIs can still observe/approve them; a second
+	// Ctrl-C forces exit. A single signal channel is essential: NotifyContext
+	// plus a second Notify channel would BOTH receive the first SIGINT, and
+	// the second handler would os.Exit immediately, defeating the drain.
+	ctx, cancelServe := stdctx.WithCancel(stdctx.Background())
+	defer cancelServe()
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt)
+	defer signal.Stop(sigs)
 	go func() {
-		<-second
-		fmt.Fprintln(os.Stderr, "\nomni serve: second interrupt — exiting immediately")
-		os.Exit(130)
-	}()
-	go func() {
-		<-ctx.Done()
+		<-sigs
 		fmt.Fprintln(os.Stderr, "\nomni serve: shutting down — waiting for running turns (up to 10s; Ctrl-C again to force)")
-		h.Drain(10 * time.Second)
-		// closing the listeners unblocks Serve below
-		h.mu.Lock()
-		for _, l := range h.listeners {
-			l.Close()
+		drained := make(chan struct{})
+		go func() {
+			h.Drain(10 * time.Second)
+			// Closing listeners after the drain stops new connections; the
+			// HTTP server is closed by its ctx watcher once cancelServe fires.
+			h.mu.Lock()
+			for _, l := range h.listeners {
+				l.Close()
+			}
+			h.mu.Unlock()
+			cancelServe()
+			close(drained)
+		}()
+		select {
+		case <-sigs:
+			fmt.Fprintln(os.Stderr, "\nomni serve: second interrupt — exiting immediately")
+			os.Exit(130)
+		case <-drained:
 		}
-		h.mu.Unlock()
 	}()
 
 	if *socket == "" && *tcpAddr == "" && *httpAddr == "" {
 		fmt.Fprintln(os.Stderr, "omni serve: speaking the omni JSON-RPC protocol on stdio (model "+m+")")
+		go func() {
+			<-ctx.Done()
+			_ = os.Stdin.Close() // unblock Serve's blocking read on shutdown
+		}()
 		ipc.NewServer(os.Stdout, h).Serve(ctx, os.Stdin)
 		return nil
 	}
 
 	if *httpAddr != "" {
+		loopback, lerr := isLoopbackListenAddr(*httpAddr)
+		if lerr != nil {
+			return lerr
+		}
+		tlsOn := *tlsCert != "" && *tlsKey != ""
+		if !loopback && !tlsOn {
+			return fmt.Errorf("refusing plaintext HTTP on non-loopback %q: the bearer token/cookie would cross the network in clear text — bind 127.0.0.1/[::1], or supply --tls-cert and --tls-key", *httpAddr)
+		}
 		token, err := loadOrCreateToken()
 		if err != nil {
 			return fmt.Errorf("could not prepare the http auth token: %v", err)
 		}
 		mux := http.NewServeMux()
 		ipc.NewHTTPTransport(h).Register(mux)
-		handler := authMiddleware(token, mux)
-		srv := &http.Server{Addr: *httpAddr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+		handler := authMiddleware(token, tlsOn, mux)
+		srv := &http.Server{
+			Addr: *httpAddr, Handler: handler, ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout: 120 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		}
 		ln, lerr := net.Listen("tcp", *httpAddr)
 		if lerr != nil {
 			return fmt.Errorf("could not listen on %s: %v", *httpAddr, lerr)
 		}
-		fmt.Fprintf(os.Stderr, "omni serve: web GUI at http://%s/ (model %s)\n", ln.Addr(), m)
-		fmt.Fprintf(os.Stderr, "  auth token: %s\n", token)
-		fmt.Fprintf(os.Stderr, "  first open: http://%s/?token=%s — the browser remembers it (cookie)\n", ln.Addr(), token)
+		scheme := "http"
+		if tlsOn {
+			scheme = "https"
+		}
+		fmt.Fprintf(os.Stderr, "omni serve: web GUI at %s://%s/ (model %s)\n", scheme, ln.Addr(), m)
+		fmt.Fprintf(os.Stderr, "  first open: %s://%s/?token=%s — sets an HttpOnly cookie and redirects to a clean URL\n", scheme, ln.Addr(), token)
+		if p, perr := httpTokenPath(); perr == nil {
+			fmt.Fprintf(os.Stderr, "  token file: %s (clients read it automatically; rotate by deleting it while stopped)\n", p)
+		}
 		go func() {
 			<-ctx.Done()
 			srv.Close()
 		}()
-		serr := srv.Serve(ln)
+		var serr error
+		if tlsOn {
+			serr = srv.ServeTLS(ln, *tlsCert, *tlsKey)
+		} else {
+			serr = srv.Serve(ln)
+		}
 		if serr != nil && ctx.Err() == nil {
 			return fmt.Errorf("http serve failed: %v", serr)
 		}
@@ -1810,7 +2044,19 @@ func serveCmd(args []string) error {
 	}
 
 	var ln net.Listener
+	tcpToken := ""
 	if *tcpAddr != "" {
+		loopback, lerr := isLoopbackListenAddr(*tcpAddr)
+		if lerr != nil {
+			return lerr
+		}
+		if !loopback {
+			return fmt.Errorf("raw --tcp on %q is refused: the protocol is for local clients only and its bearer token would cross plaintext — bind 127.0.0.1/[::1]; use --http with TLS for remote clients", *tcpAddr)
+		}
+		tcpToken, err = loadOrCreateToken()
+		if err != nil {
+			return fmt.Errorf("could not prepare the TCP auth token: %v", err)
+		}
 		ln, err = net.Listen("tcp", *tcpAddr)
 	} else {
 		if err := os.Remove(*socket); err != nil && !os.IsNotExist(err) {
@@ -1823,6 +2069,9 @@ func serveCmd(args []string) error {
 	}
 	defer ln.Close()
 	fmt.Fprintf(os.Stderr, "omni serve: listening on %s (model %s)\n", ln.Addr(), m)
+	if tcpToken != "" {
+		fmt.Fprintln(os.Stderr, "  raw TCP requires the persisted omni token; omni-tui and omni ipc-client -tcp read it automatically")
+	}
 	go func() {
 		<-ctx.Done()
 		ln.Close()
@@ -1839,7 +2088,11 @@ func serveCmd(args []string) error {
 		}
 		go func() {
 			defer conn.Close()
-			ipc.NewServer(conn, h).Serve(ctx, conn)
+			srv := ipc.NewServer(conn, h)
+			if tcpToken != "" {
+				srv.RequireToken(tcpToken)
+			}
+			srv.Serve(ctx, conn)
 		}()
 	}
 }

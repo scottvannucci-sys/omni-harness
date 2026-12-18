@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 // HTTPTransport serves the omni protocol over HTTP+SSE.
@@ -22,8 +24,12 @@ type HTTPTransport struct {
 type sseConn struct {
 	w       http.ResponseWriter
 	flusher http.Flusher
-	closed  chan struct{}
 }
+
+const (
+	sseQueueSize    = 512
+	sseWriteTimeout = 5 * time.Second
+)
 
 // NewHTTPTransport wraps a handler for HTTP serving.
 func NewHTTPTransport(h Handler) *HTTPTransport {
@@ -41,6 +47,10 @@ func (t *HTTPTransport) Register(mux *http.ServeMux) {
 func (t *HTTPTransport) handleRPC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, `{"error":"POST only"}`, http.StatusMethodNotAllowed)
+		return
+	}
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		http.Error(w, `{"error":"Content-Type must be application/json"}`, http.StatusUnsupportedMediaType)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
@@ -96,30 +106,113 @@ func (t *HTTPTransport) handleEvents(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, ": omni events\n\n")
 	flusher.Flush()
 
-	conn := &sseConn{w: w, flusher: flusher, closed: make(chan struct{})}
-	em := &sseEmitter{conn: conn}
+	conn := &sseConn{w: w, flusher: flusher}
+	em := newSSEEmitter(conn)
 	t.h.Attach(em)
-	defer t.h.Detach(em)
+	defer func() {
+		t.h.Detach(em)
+		em.shutdown()
+	}()
 
-	// block until the client disconnects
-	<-r.Context().Done()
+	// Wake on client disconnect or on a slow-subscriber overflow/write error.
+	select {
+	case <-r.Context().Done():
+	case <-em.done:
+	}
 }
 
-// sseEmitter writes notifications to one SSE connection.
-type sseEmitter struct{ conn *sseConn }
+// sseEmitter decouples turn/worker goroutines from network I/O. Emit only
+// enqueues onto a bounded buffer and never blocks the agent; a single writer
+// goroutine serializes frames and flushes for this connection. A subscriber
+// that stops reading overflows its queue or hits the write deadline and is
+// disconnected rather than stalling every turn.
+type sseEmitter struct {
+	conn       *sseConn
+	rc         *http.ResponseController
+	mu         sync.Mutex
+	closed     bool
+	queue      chan []byte
+	done       chan struct{}
+	writerDone chan struct{}
+}
+
+func newSSEEmitter(conn *sseConn) *sseEmitter {
+	e := &sseEmitter{
+		conn:       conn,
+		rc:         http.NewResponseController(conn.w),
+		queue:      make(chan []byte, sseQueueSize),
+		done:       make(chan struct{}),
+		writerDone: make(chan struct{}),
+	}
+	go e.writeLoop()
+	return e
+}
+
+// closeEmitter marks the connection closed. Caller may or may not hold e.mu.
+func (e *sseEmitter) closeEmitterLocked() {
+	if !e.closed {
+		e.closed = true
+		close(e.done)
+	}
+}
+
+func (e *sseEmitter) closeEmitter() {
+	e.mu.Lock()
+	e.closeEmitterLocked()
+	e.mu.Unlock()
+}
 
 func (e *sseEmitter) Emit(method string, params any) {
 	b, err := encodeNotification(method, params)
 	if err != nil {
 		return
 	}
-	select {
-	case <-e.conn.closed:
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
 		return
-	default:
 	}
-	fmt.Fprintf(e.conn.w, "data: %s\n\n", b[:len(b)-1]) // strip newline for SSE framing
-	e.conn.flusher.Flush()
+	select {
+	case e.queue <- b:
+	default:
+		// Slow/dead subscriber: disconnect instead of blocking producers.
+		e.closeEmitterLocked()
+	}
+}
+
+func (e *sseEmitter) writeLoop() {
+	defer close(e.writerDone)
+	for {
+		select {
+		case <-e.done:
+			return
+		case b := <-e.queue:
+			select {
+			case <-e.done:
+				return
+			default:
+			}
+			// Bound a blocked write so a non-reading client cannot pin the
+			// writer goroutine forever. Deadline support is optional for
+			// wrapped ResponseWriters.
+			_ = e.rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+			if _, err := fmt.Fprintf(e.conn.w, "data: %s\n\n", b[:len(b)-1]); err != nil {
+				e.closeEmitter()
+				return
+			}
+			e.conn.flusher.Flush()
+		}
+	}
+}
+
+// shutdown closes the emitter, interrupts a blocked write if possible, and
+// waits for the writer goroutine before the handler returns its ResponseWriter.
+func (e *sseEmitter) shutdown() {
+	e.closeEmitter()
+	if e.rc != nil {
+		_ = e.rc.SetWriteDeadline(time.Now()) // unblock a write to a stalled peer
+	}
+	<-e.writerDone
 }
 
 func (t *HTTPTransport) handleIndex(w http.ResponseWriter, r *http.Request) {

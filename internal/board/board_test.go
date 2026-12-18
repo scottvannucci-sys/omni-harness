@@ -118,3 +118,73 @@ func TestBoardOnChangeHook(t *testing.T) {
 		t.Fatalf("onChange fired %d times, want 2", hits)
 	}
 }
+
+func TestReviewSeparateBoardHandlesDoNotLoseUpdates(t *testing.T) {
+	ws := t.TempDir()
+	// Two independently loaded handles model a tool call and a worker/RPC
+	// operating concurrently. Each must see the other's committed card.
+	a, err := Load(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Load(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := a.Add("from A", "todo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := b.Add("from B", "todo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Note(first.ID, "A note"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Move(second.ID, "review"); err != nil {
+		t.Fatal(err)
+	}
+	final, err := Load(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cards := final.Cards()
+	if len(cards) != 2 || cards[0].ID == cards[1].ID {
+		t.Fatalf("lost update or duplicate id across handles: %+v", cards)
+	}
+	byID := map[string]Card{}
+	for _, c := range cards {
+		byID[c.ID] = c
+	}
+	if len(byID[first.ID].Notes) != 1 || byID[second.ID].Column != "review" {
+		t.Fatalf("cross-handle mutations overwritten: %+v", cards)
+	}
+}
+
+func TestReviewConcurrentSeparateHandles(t *testing.T) {
+	ws := t.TempDir()
+	const n = 12
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			b, err := Load(ws)
+			if err == nil {
+				_, err = b.Add(string(rune('a'+i)), "todo")
+			}
+			errs <- err
+		}(i)
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	final, err := Load(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(final.Cards()); got != n {
+		t.Fatalf("cards = %d, want %d (lost concurrent updates)", got, n)
+	}
+}

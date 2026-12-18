@@ -2,16 +2,26 @@
 
 A speed-first, local-first AI agent harness — your own "DeepSeek Harness" / "Hermes" style stack, built around local models served by Ollama or vLLM.
 
-**Status: 1.0.0-rc1.** The full roadmap is implemented and live-verified: Go engine (agent loop, tools, context management, safety), one JSON-RPC protocol served over stdio/TCP/HTTP, and three clients — a streaming CLI, a Rust TUI, and a web GUI. See [CHANGELOG.md](CHANGELOG.md) for the release history and [docs/ROADMAP.md](docs/ROADMAP.md) for the milestone-by-milestone story.
+**Status: 1.1.0.** The full roadmap is implemented and live-verified: Go engine (agent loop, tools, context management, safety), one JSON-RPC protocol served over stdio/TCP/HTTP, and three clients — a streaming CLI, a Rust TUI, and a web GUI. See [CHANGELOG.md](CHANGELOG.md) for the release history and [docs/ROADMAP.md](docs/ROADMAP.md) for the milestone-by-milestone story. The v1.1 hardening pass adds session-scoped grants/state, convergent compaction, transactional board updates, credential-ref round-tripping, URL-only HTTP MCP config, and regression coverage for the new paths.
 
 ## Install
 
-You need [Go 1.22+](https://go.dev/dl/) and (for the TUI) [Rust](https://rustup.rs):
+You need [Go 1.22+](https://go.dev/dl/) and (for the TUI) [Rust](https://rustup.rs).
 
+**Windows (PowerShell):**
 ```powershell
 git clone <your-fork> omni-harness; cd omni-harness
 go build -o bin/omni.exe ./cmd/omni          # the engine + CLI (one binary)
-cargo build                                   # the TUI (tui/target/debug/omni-tui.exe)
+cargo build --release --manifest-path tui/Cargo.toml   # tui/target/release/omni-tui.exe
+```
+
+**Linux / macOS:**
+```bash
+git clone <your-fork> omni-harness && cd omni-harness
+mkdir -p bin
+go build -o bin/omni ./cmd/omni              # the engine + CLI (one binary)
+cargo build --release --manifest-path tui/Cargo.toml   # tui/target/release/omni-tui
+export PATH="$PWD/bin:$PATH"                 # or invoke ./bin/omni explicitly
 ```
 
 ## Configure (2 minutes)
@@ -44,7 +54,7 @@ Environment overrides everything: `OMNI_BASE_URL`, `OMNI_MODEL`, `OMNI_API_KEY`,
 omni run "Create hello.txt containing 'hi from omni', then read it back to verify."
 omni chat                                  # interactive multi-turn REPL
 omni serve --http 127.0.0.1:8460           # then open http://127.0.0.1:8460/ (web GUI)
-omni serve --tcp 127.0.0.1:8421            # then: omni-tui.exe 127.0.0.1:8421 (TUI)
+omni serve --tcp 127.0.0.1:8421            # then: omni-tui.exe 127.0.0.1:8421 (Windows) / omni-tui 127.0.0.1:8421 (Linux/macOS)
 ```
 
 Every surface streams tokens, tool events (`▸ run_command …` / `✓ 180ms, 9B`),
@@ -63,6 +73,14 @@ thinking (dimmed, or live with `-v`), and telemetry (`25.2 tok/s · ctx 10.6k/1.
   over the protocol.
 - Headless `omni run` is **default-deny** — commands are refused with guidance
   unless you pass `-auto-approve` (which still cannot bypass the deny-list).
+- **Transport auth:** the 192-bit token lives in `~/.omni-harness/http-token`
+  (rotate by deleting it while `serve` is stopped). `--http` is loopback-only
+  unless `--tls-cert`/`--tls-key` are supplied; the first `/?token=` open sets
+  an HttpOnly/SameSite=Strict (Secure under TLS) cookie and redirects to `/`.
+  Cookie-authenticated writes also require `X-Omni-CSRF: 1` and a same-origin
+  `Origin`; CLI clients should send `X-Omni-Token`. Raw `--tcp` is
+  loopback-only and requires the same token in `initialize` (the TUI and
+  `omni ipc-client -tcp` read it automatically, or use `OMNI_TOKEN`).
 
 ## Everyday features
 
@@ -81,15 +99,46 @@ thinking (dimmed, or live with `-v`), and telemetry (`25.2 tok/s · ctx 10.6k/1.
 | Editing & search | the model edits with literal `edit_file` (cheap, exact-match) and finds things with read-only `grep`/`glob` — no approval needed to look; every file change shows a **diff preview** before it lands |
 | Fewer approval prompts | a curated read-only list (`dir`, `cat`, `git status`, `--version`, …) is pre-approved by default (chain-guarded: `dir > x` still asks); add your own via `safety.command_allow_patterns`; the deny-list still wins over everything; disable the built-in list with `default_allow_readonly: false` |
 | Process sandbox | every command runs in a Job Object — spawned trees die with their command (kill-on-close), per-process memory cap; `safety.sandbox: false` to disable |
-| Web lookups | the model fetches pages with the read-only `web_fetch` tool — no approval, no curl; text/JSON only |
+| Web lookups | the model fetches **public** pages with the read-only `web_fetch` tool — no approval, no curl; text/JSON only; loopback/private/LAN/link-local/metadata/reserved destinations and HTTPS→HTTP redirect downgrades are refused at dial time (also across redirects; DNS is pinned to the validated public IP) |
 | Review mode | `safety.review_edits: true` routes file edits through approval with the diff shown in the prompt/banner |
 | Projects/workspaces | `"projects": { "alpha": "C:/path/to/alpha" }` — switch from the GUI sidebar; each workspace has its own sessions, `omni.md`, and tool root |
 | Kanban board + workers | every workspace has a board (`.omni/board.json`); the model tracks work with board tools, and **▶ worker** on a GUI card spawns a detached agent that claims the card, does the work in its own session, and parks it in review (cap: `agents.max_workers`; auto-pickup: `agents.auto_pickup`; daily spend cap: `agents.daily_token_cap`; stale claims auto-release after `agents.claim_timeout_minutes`) |
 | Durable teammates | the model can spawn **named** agents (`spawn_agent` with a `name`) and message them again later (`send_agent`) — multi-turn persistent agents that remember their own transcripts; listed live in the sidebar's Teammates section |
-| MCP servers | stdio servers (`command`+`args`, e.g. filesystem, fetch, git, memory) **or remote HTTP servers** (`"url"`, optional `"headers"`); tools appear as `name.*` with fail-closed approvals; `api_key_ref` keeps API keys in the Windows Credential Manager instead of plaintext config |
+| MCP servers | stdio servers (`command`+`args`, e.g. filesystem, fetch, git, memory) **or remote HTTP servers** (`"url"`, optional `"headers"`); tools appear as `name.*` with fail-closed approvals; `api_key_ref` reads the Windows Credential Manager, or on Linux/macOS the environment variable `OMNI_SECRET_<UPPERCASED_REF>` (for example `omni:openai` → `OMNI_SECRET_OMNI_OPENAI`) instead of plaintext config |
 | Web GUI | `omni serve --http 127.0.0.1:8460` — modern app shell: sidebar (projects, sessions, tools, MCP servers), centered chat, markdown rendering, live telemetry, session tabs; token auth on first open |
 | Background jobs, live | started with `background:true`, output streams into every surface (`[job-001] …`) while the job runs; `job_output`/`job_kill` from the model |
 | Input comfort | chat: trailing `\` for multi-line prompts, `/history` + `/h<N>` recall; TUI/GUI: ↑/↓ recall; GUI: session dropdown + New |
+
+## Platform notes (Linux / macOS)
+
+- The Go core cross-compiles and the full Go test binaries compile for Linux.
+  Run the native suite on Linux before relying on it:
+  ```bash
+  gofmt -l cmd internal          # should print nothing
+  go vet ./...
+  go test ./... -timeout 600s
+  cargo test --manifest-path tui/Cargo.toml
+  cargo build --release --manifest-path tui/Cargo.toml
+  ```
+- `scripts/check.ps1` and `scripts/release.ps1` are Windows/PowerShell-specific;
+  the GitHub workflow currently runs on `windows-latest`. On Linux run the
+  commands above manually. `scripts/release.ps1` does not produce Linux
+  artifacts.
+- **Process sandbox:** the Job Object sandbox is Windows-only. On Linux/macOS
+  `safety.sandbox` is currently a no-op: `safety.max_process_memory_mb` is
+  ignored, and timeout/kill terminates the direct `sh` process, so detached
+  grandchildren of an approved command may survive. The approval, deny-list,
+  allow-list and workspace-confinement gates still apply. `omni doctor`
+  reports the sandbox as unavailable on these platforms.
+- `api_key_ref` resolves on Linux/macOS through environment variables such as
+  `OMNI_SECRET_OMNI_OPENAI`; export them in the service/user environment before
+  starting `omni serve`.
+- `omni-tui` and `omni ipc-client -tcp` read `~/.omni-harness/http-token`
+  automatically (or `OMNI_TOKEN` if set). Raw `--tcp` is loopback-only and
+  token-authenticated; Unix sockets rely on local filesystem permissions.
+- Cross-process locks for board/spend state use atomically created `.lock`
+  directories and work on Linux; lock recovery assumes operations finish
+  within about 30 seconds.
 
 ## Evals (the regression gate)
 

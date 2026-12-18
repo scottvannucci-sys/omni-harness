@@ -220,7 +220,7 @@ func TestApprovalDecisions(t *testing.T) {
 		if len(ap.seen) != tc.wantAsks {
 			t.Fatalf("%s: approvals asked = %d, want %d", tc.dec, len(ap.seen), tc.wantAsks)
 		}
-		if tc.wantGrant && eng.grants["run_command"] != true {
+		if tc.wantGrant && !eng.hasGrant(sess.ID, "run_command") {
 			t.Fatalf("%s: session grant not set", tc.dec)
 		}
 		// find the FIRST tool message and check its denial flag

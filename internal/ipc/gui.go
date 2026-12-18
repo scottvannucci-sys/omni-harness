@@ -309,6 +309,7 @@ const indexHTML = `<!doctype html>
         <option value="low">thinking: low</option>
         <option value="medium">thinking: medium</option>
         <option value="high">thinking: high</option>
+        <option value="off">thinking: off</option>
       </select>
       <select id="presetSel" title="agent presets — pick one to fill the composer, then spawn">
         <option value="">preset: none</option>
@@ -364,6 +365,7 @@ let nextId = 1, hdrBase = 'omni';
 // Each open session owns a hidden log div and its own input history.
 // Notifications carry sessionId and route themselves.
 const views = {};            // sid → {el, streamEl, inputHistory, historyPos}
+const pendingApprovals = {}; // sid → full approval.request payload
 let activeSid = null;
 
 function viewOf(sid) {
@@ -374,6 +376,31 @@ function viewOf(sid) {
     views[sid] = {el, streamEl: null, inputHistory: [], historyPos: -1};
   }
   return views[sid];
+}
+
+function resetViews() {
+  for (const id of Object.keys(views)) delete views[id];
+  for (const id of Object.keys(pendingApprovals)) delete pendingApprovals[id];
+  activeSid = null;
+  document.getElementById('log').innerHTML = '';
+  stateChip.classList.remove('on');
+  meter.style.width = '0';
+  banner.style.display = 'none';
+  banner.dataset.sid = '';
+}
+
+// The embedded CATALOG is only the first paint. Re-fetch live tools/MCP/
+// workspace data when entering settings or switching workspaces.
+async function refreshCatalog() {
+  try {
+    const c = await rpc('ui.catalog', {});
+    if (c) {
+      CATALOG.tools = c.tools || [];
+      CATALOG.mcp = c.mcp || [];
+      CATALOG.projects = c.projects || [];
+    }
+  } catch {}
+  return CATALOG;
 }
 
 function renderSidebar() {
@@ -418,8 +445,12 @@ function renderSidebar() {
       b.textContent = pr.name + ' …';
       try {
         await rpc('workspace.switch', {name: pr.name});
+        resetViews();
+        await refreshCatalog();
+        const sessions = await renderRecent();
+        if (sessions.length) await switchSession(sessions[0].id);
+        else await newSession();
         row('▸', 'switched to workspace ' + pr.name + ' (' + pr.path + ')', 'dim');
-        await renderRecent();
         renderSidebar();
       } catch (e) {
         b.textContent = pr.name;
@@ -444,7 +475,8 @@ async function renderRecent() {
       b.onclick = () => switchSession(s.id);
       recentList.appendChild(b);
     }
-  } catch {}
+    return sessions;
+  } catch { return []; }
 }
 
 // ── tiny markdown renderer (stdlib-free) ────────────────────────────────
@@ -459,9 +491,12 @@ function esc(s) {
 const BT = String.fromCharCode(96);
 function inlineMd(s) {
   let h = esc(s);
-  h = h.replace(new RegExp(BT + '([^' + BT + ']+)' + BT, 'g'), '<code>$1</code>');
+  // Protect code spans from bold/italic substitution inside them.
+  const codes = [];
+  h = h.replace(new RegExp(BT + '([^' + BT + ']+)' + BT, 'g'), (_, code) => '\u0001' + (codes.push(code) - 1) + '\u0002');
   h = h.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
   h = h.replace(/\*([^*\n]+)\*/g, '<i>$1</i>');
+  h = h.replace(/\u0001(\d+)\u0002/g, (_, i) => '<code>' + codes[Number(i)] + '</code>');
   return h;
 }
 let mdCopySeq = 0;
@@ -543,16 +578,22 @@ function stream(text, sid) {
   if (!v.streamEl) {
     const d = document.createElement('div'); d.className = 'row ai';
     const p = document.createElement('span'); p.className = 'pref'; p.textContent = '     omni ';
-    const t = document.createElement('span'); t.textContent = text;
+    const t = document.createElement('span');
     d.appendChild(p); d.appendChild(t); v.el.appendChild(d);
     v.streamEl = t;
-  } else { v.streamEl.textContent += text; }
+    v.streamRaw = '';
+  }
+  // Render Markdown live (not only after a reload). mdToHtml HTML-escapes
+  // first; unfinished fences are closed by the renderer on each update.
+  v.streamRaw = (v.streamRaw || '') + text;
+  v.streamEl.innerHTML = mdToHtml(v.streamRaw);
   if (sid === activeSid) scrollBottom(v);
 }
 function closeStream(sid) {
   if (sid === undefined) sid = activeSid;
   const v = viewOf(sid);
   v.streamEl = null;
+  v.streamRaw = '';
   v.el.appendChild(document.createElement('div'));
   if (sid === activeSid) scrollBottom(v);
 }
@@ -563,7 +604,9 @@ function scrollBottom(v) {
 
 async function rpc(method, params) {
   const id = nextId++;
-  const res = await fetch('/rpc', {method:'POST', headers:{'Content-Type':'application/json'},
+  // Custom header is CSRF defense for cookie-authenticated writes: it
+  // forces a CORS preflight cross-origin and is rejected without it.
+  const res = await fetch('/rpc', {method:'POST', headers:{'Content-Type':'application/json','X-Omni-CSRF':'1'},
     body: JSON.stringify({jsonrpc:'2.0', id, method, params})});
   const v = await res.json();
   if (v.error) throw new Error(v.error.message);
@@ -571,10 +614,31 @@ async function rpc(method, params) {
 }
 
 function respond(decision, sid) {
-  banner.style.display = 'none';
-  const params = {decision};
-  if (sid) params.sessionId = sid;
-  rpc('approval.respond', params).catch(e => row('▸', 'approval failed: ' + e.message, 'err'));
+  const params = {decision, sessionId: sid};
+  rpc('approval.respond', params).then(res => {
+    if (res && res.delivered) {
+      delete pendingApprovals[sid];
+      renderApproval();
+    } else {
+      row('▸', 'no approval was pending for session ' + (sid || '').slice(0, 8) + ' (it may have expired or been answered elsewhere)', 'warn', sid);
+      delete pendingApprovals[sid];
+      renderApproval();
+    }
+  }).catch(e => row('▸', 'approval failed: ' + e.message, 'err', sid));
+}
+
+// Show the active session's pending approval. Other tabs keep theirs queued
+// in pendingApprovals and reveal it when switched to.
+function renderApproval() {
+  const p = activeSid ? pendingApprovals[activeSid] : null;
+  if (!p) {
+    banner.style.display = 'none';
+    banner.dataset.sid = '';
+    return;
+  }
+  bannerText.textContent = ' ⚠ ' + p.tool + ' ' + (p.summary || '') + '  (session ' + activeSid.slice(0, 8) + ')';
+  banner.dataset.sid = activeSid;
+  banner.style.display = 'block';
 }
 
 function handleNotif(n) {
@@ -598,15 +662,15 @@ function handleNotif(n) {
       break;
     case 'approval.request':
       closeStream(sid);
-      if (p.status === 'pending') row('▸', 'an approval is pending on the server', 'warn', sid);
+      if (p.status === 'pending' && !p.tool) row('▸', 'an approval is pending on the server', 'warn', sid);
       else {
         if (p.diff) {
           row('◇', 'diff ' + (p.path || '') + ' — review before deciding', 'warn', sid);
           (p.diff || '').split('\n').forEach(ln => row('', ln, 'dim', sid));
         }
-        bannerText.textContent = ' ⚠ ' + p.tool + ' ' + (p.summary || '') + (sid ? '  (session ' + sid.slice(0, 8) + ')' : '');
-        banner.style.display = 'block';
-        banner.dataset.sid = sid || '';
+        pendingApprovals[sid] = p;
+        renderApproval();
+        if (sid !== activeSid) toast('omni: approval needed', 'session ' + sid.slice(0, 8) + ': ' + (p.tool || 'tool') + ' ' + (p.summary || '').slice(0, 100));
       }
       break;
     case 'job.output':
@@ -621,6 +685,8 @@ function handleNotif(n) {
       break;
     case 'turn.complete':
       closeStream(sid);
+      delete pendingApprovals[sid];
+      if (sid === activeSid) renderApproval();
       const v = viewOf(sid);
       const durTxt = fmtDur(p.durationMs || 0);
       const tokTxt = fmtTok(p.tokensIn || 0) + '/' + fmtTok(p.tokensOut || 0) + ' tok';
@@ -703,8 +769,16 @@ function fmtDur(ms) {
 function fmtTok(n) { return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n); }
 
 const es = new EventSource('/events');
+let streamWasLost = false;
 es.onmessage = e => { try { handleNotif(JSON.parse(e.data)); } catch {} };
-es.onerror = () => { hdr.textContent = 'event stream lost — reconnecting…'; };
+es.onerror = () => { streamWasLost = true; hdr.textContent = 'event stream lost — reconnecting…'; };
+es.onopen = () => {
+  if (!streamWasLost) return;
+  streamWasLost = false;
+  // Events during the outage were not replayed. Re-fetch the active session
+  // snapshot (and pending approval details) instead of leaving a stuck UI.
+  if (activeSid) resyncActiveSession();
+};
 
 // ── spend chip (today's tokens + optional cost, Tier-A visibility) ──────
 async function refreshSpend() {
@@ -728,6 +802,7 @@ async function boot() {
     modelChip.textContent = hdrBase;
     footText.innerHTML = '<b>omni v' + (init.version || '?') + '</b><br>' +
       (init.baseUrl || '').replace(/^https?:\/\//, '');
+    await refreshCatalog();
     renderSidebar();
     renderRecent();
     refreshModelSel();
@@ -781,6 +856,24 @@ function renderSnapshot(snap, sid) {
   closeStream(sid);
 }
 
+async function resyncActiveSession() {
+  const id = activeSid;
+  if (!id) return;
+  try {
+    const res = await rpc('session.resume', {sessionId: id});
+    if (activeSid !== id) return;
+    const v = viewOf(id);
+    v.el.innerHTML = '';
+    v.streamEl = null;
+    v.streamRaw = '';
+    v.act = null;
+    renderSnapshot(res.snapshot, id);
+    hdr.textContent = 'session ' + id.slice(0, 8);
+  } catch (e) {
+    hdr.textContent = 'reconnect sync failed — retrying…';
+  }
+}
+
 async function switchSession(id) {
   if (!id) return;
   if (!views[id]) {
@@ -799,7 +892,7 @@ async function switchSession(id) {
   for (const [sid, v] of Object.entries(views)) v.el.className = 'logview' + (sid === id ? ' active' : '');
   renderSidebar();
   hdr.textContent = 'session ' + id.slice(0, 8);
-  banner.style.display = 'none';
+  renderApproval();
 }
 
 document.getElementById('newBtn').onclick = () => newSession();
@@ -838,7 +931,7 @@ spawnBtn.onclick = async () => {
   input.value = ''; autoGrow();
   row('▸', 'spawning sub-agent…', 'dim');
   try {
-    const res = await rpc('agent.spawn', {text});
+    const res = await rpc('agent.spawn', {text, preset: presetSel.value, reasoning: thinkSel.value});
     row('▸', 'sub-agent running in session ' + res.sessionId.slice(0, 8) + ' — it appears in the sidebar as it works', 'dim');
     renderRecent();
   } catch (e) { row('▸', 'spawn failed: ' + e.message, 'err'); }
@@ -1007,6 +1100,7 @@ document.getElementById('gearTop').onclick = openSettings;
 
 async function openSettings() {
   try {
+    await refreshCatalog();
     S = await rpc('settings.get', {});
     renderSettings();
     document.getElementById('modalWrap').classList.add('open');
@@ -1267,7 +1361,18 @@ function renderProjects() {
       rm.onclick = async () => {
         try {
           const res = await rpc('settings.removeProject', {name: pr.name});
-          note(res.note || 'removed'); await openSettingsRefresh(); renderSidebar();
+          const wasActive = pr.active;
+          note(res.note || 'removed');
+          await openSettingsRefresh();
+          await refreshCatalog();
+          renderSidebar();
+          if (wasActive) {
+            resetViews();
+            const sessions = await renderRecent();
+            if (sessions.length) await switchSession(sessions[0].id);
+            else await newSession();
+            renderSidebar();
+          }
         } catch (e) { note('failed: ' + e.message); }
       };
       r.appendChild(rm);
@@ -1284,7 +1389,7 @@ function renderProjects() {
     note('adding…');
     try {
       const res = await rpc('settings.addProject', {name: n.value, path: pa.value});
-      note(res.note || 'added'); await openSettingsRefresh(); renderSidebar();
+      note(res.note || 'added'); await openSettingsRefresh(); await refreshCatalog(); renderSidebar();
     } catch (e) { note('failed: ' + e.message); }
   };
   add.appendChild(n); add.appendChild(pa); add.appendChild(btn); p.appendChild(add);
@@ -1296,7 +1401,8 @@ function renderMCP() {
   for (const s of S.mcp) {
     const r = el('div', 'mrow');
     const nm = el('span', 'grow'); nm.textContent = s.name;
-    const sub = el('span', 'sub'); sub.textContent = s.command + ' · ' + s.tools + ' tool(s)';
+    const target = s.url || s.command || 'remote';
+    const sub = el('span', 'sub'); sub.textContent = target + ' · ' + s.tools + ' tool(s)';
     nm.appendChild(document.createElement('br')); nm.appendChild(sub);
     r.appendChild(nm);
     r.appendChild(el('span', 'sub', 'sampling'));
@@ -1330,6 +1436,7 @@ function renderSafety() {
 }
 
 async function openSettingsRefresh() {
+  await refreshCatalog();
   S = await rpc('settings.get', {});
   renderSettings(); note('');
   refreshPresets(); // keep the composer preset dropdown in sync after saves

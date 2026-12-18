@@ -88,7 +88,7 @@ func (t MCPTool) Exec(ctx stdctx.Context, raw json.RawMessage) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("MCP server %q is unavailable: %v — its tools are offline; tell the user or continue without them", t.Server, err)
 	}
-	res, err := client.CallTool(t.Tool.Name, raw)
+	res, err := client.CallToolContext(ctx, t.Tool.Name, raw)
 	if err != nil {
 		// the call may have killed the server (or it died mid-call): the
 		// next use reconnects; this call is guidance

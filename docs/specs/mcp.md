@@ -4,6 +4,12 @@ Target milestone: v1.1 (round 1 = client + bridge + config; round 2 = live
 community-server verification). Owners: `internal/mcp`, `internal/tools/mcp.go`,
 `cmd/omni` (config/doctor/wiring).
 
+> Implementation update: MCP also supports **streamable HTTP** servers configured
+> directly under top-level `"mcp": {"<name>": {"url": "https://…/mcp", "headers": {…}}}`
+> (URL xor `command`), with bounded requests, refused redirects, response-id
+> checking and `Mcp-Session-Id` echoing. Sampling remains stdio-only. Config keys
+> below live under top-level `mcp`, not `mcp.servers`.
+
 ## 1. Scope and stance
 
 omni is an **MCP client**: external MCP servers run as child processes, and

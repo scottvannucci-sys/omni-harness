@@ -52,28 +52,34 @@ func PermissionFor(t Tool) Permission {
 // ---- workspace confinement ----
 
 // resolveExisting resolves symlinks along the deepest existing prefix of
-// path (EvalSymlinks fails on non-existent tails; escapes can hide there).
-func resolveExisting(path string) string {
+// path. A dangling symlink (or any other resolution failure) is an error:
+// failing open here would let a lexical "inside" path create a target
+// outside the workspace when os.WriteFile follows the link.
+func resolveExisting(path string) (string, error) {
 	p := path
 	for {
-		if _, err := os.Lstat(p); err == nil {
+		_, lerr := os.Lstat(p)
+		if lerr == nil {
 			break
+		}
+		if !os.IsNotExist(lerr) {
+			return "", fmt.Errorf("could not inspect %q: %v", p, lerr)
 		}
 		parent := filepath.Dir(p)
 		if parent == p {
-			return path // nothing exists; nothing to resolve
+			return "", fmt.Errorf("no existing ancestor could be resolved for %q", path)
 		}
 		p = parent
 	}
 	real, err := filepath.EvalSymlinks(p)
 	if err != nil {
-		return path
+		return "", fmt.Errorf("could not resolve %q (it may be a dangling symlink or inaccessible): %v", p, err)
 	}
 	rel, err := filepath.Rel(p, path)
 	if err != nil {
-		return path
+		return "", fmt.Errorf("could not resolve %q relative to %q: %v", path, p, err)
 	}
-	return filepath.Join(real, rel)
+	return filepath.Join(real, rel), nil
 }
 
 func sameDir(a, b string) bool {
@@ -95,8 +101,14 @@ func (e *Env) Constrain(p string) (string, error) {
 	}
 	abs = filepath.Clean(abs)
 
-	workReal := resolveExisting(e.WorkDir)
-	target := resolveExisting(abs)
+	workReal, err := resolveExisting(e.WorkDir)
+	if err != nil {
+		return "", fmt.Errorf("could not resolve the workspace root: %v", err)
+	}
+	target, err := resolveExisting(abs)
+	if err != nil {
+		return "", fmt.Errorf("%q cannot be safely resolved inside the workspace: %v — if this is a symlink, point it at an existing file inside the workspace", p, err)
+	}
 
 	rel, err := filepath.Rel(workReal, target)
 	if err != nil {
@@ -193,8 +205,14 @@ func NewAllowList(userPatterns []string) (*AllowList, error) {
 	return a, nil
 }
 
-// Match reports whether the command is pre-approved.
+// Match reports whether the command is pre-approved. User-supplied patterns
+// never auto-approve shell chaining/expansion syntax: allowing `go test; …`
+// because `go test` matched would silently turn every narrow pattern into
+// arbitrary execution.
 func (a *AllowList) Match(command string) bool {
+	if hasUnsafeShellSyntax(command) {
+		return false
+	}
 	for _, re := range a.patterns {
 		if re.MatchString(command) {
 			return true
@@ -213,16 +231,18 @@ var builtinReadOnlyPatterns = []string{
 	`^(type|cat|get-content)\b`,
 	`^(select-string|findstr|grep|rg)\b`,
 	`^(head|tail|wc)\b`,
-	`^git (status|diff|log|show|branch|remote|tag)\b`,
 	`^(where|which|get-command)\b`,
 	`^(whoami|hostname)\b`,
 	`^(go|python|node|cargo|rustc) (version|--version)\b`,
 }
 
-// hasChainOperator: the built-in list must never match commands that chain,
-// pipe, or redirect — `dir > evil.txt` starts with "dir" but mutates.
-func hasChainOperator(command string) bool {
-	return strings.ContainsAny(command, "|>&;`") || strings.Contains(command, "\n")
+// hasUnsafeShellSyntax rejects everything that can turn a pre-approved
+// prefix into another command or a write: pipelines/redirects/chains plus
+// PowerShell subexpressions `$()`/parentheses, script blocks `{}` and the
+// `%` ForEach alias, and POSIX `<(...)` process substitution. Normal quoted
+// file names and search arguments are unaffected.
+func hasUnsafeShellSyntax(command string) bool {
+	return strings.ContainsAny(command, "|&;`$(){}<%>\n\r")
 }
 
 // BuiltinReadOnlyAllowList compiles the curated list; Match also refuses
@@ -245,10 +265,116 @@ func buildBuiltinReadOnly() *AllowList {
 
 // MatchBuiltinReadOnly is the guarded match used for the built-in list.
 func MatchBuiltinReadOnly(command string) bool {
-	if hasChainOperator(command) {
+	command = strings.TrimSpace(command)
+	if command == "" || hasUnsafeShellSyntax(command) {
 		return false
 	}
+	fields := strings.Fields(command)
+	if len(fields) == 0 {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(fields[0], "\\", "/")))
+	switch {
+	case base == "rg" || base == "rg.exe":
+		// ripgrep --pre/--pre-glob execute an arbitrary preprocessor command.
+		for _, f := range fields[1:] {
+			lf := strings.ToLower(f)
+			if strings.HasPrefix(lf, "--pre") {
+				return false
+			}
+		}
+	case base == "git" || base == "git.exe":
+		return safeGitReadCommand(fields[1:])
+	}
 	return BuiltinReadOnlyAllowList().Match(command)
+}
+
+// safeGitReadCommand allows only git invocations that cannot mutate the
+// repository or launch an external diff/pager helper. The previous broad
+// `^git (status|diff|…)` prefix also pre-approved `git branch -D`,
+// `git remote remove`, `git tag <name>` and `git diff --output=<file>`.
+func safeGitReadCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	sub := strings.ToLower(args[0])
+	rest := args[1:]
+	lower := make([]string, len(rest))
+	for i, a := range rest {
+		lower[i] = strings.ToLower(a)
+	}
+	switch sub {
+	case "status":
+		// status is read-only; reject options that run an external helper or
+		// write files. Flag combinations without these remain pre-approved.
+		for _, a := range lower {
+			if strings.HasPrefix(a, "--output") || strings.HasPrefix(a, "--ext-diff") || strings.HasPrefix(a, "--no-index") || strings.HasPrefix(a, "--exec") {
+				return false
+			}
+		}
+		return true
+	case "diff", "log", "show":
+		for _, a := range lower {
+			if strings.HasPrefix(a, "--output") || strings.HasPrefix(a, "--ext-diff") ||
+				strings.HasPrefix(a, "--no-index") || strings.HasPrefix(a, "--exec") ||
+				strings.HasPrefix(a, "--textconv") || a == "--filters" || a == "--open-files-in-pager" {
+				return false
+			}
+		}
+		return true
+	case "branch":
+		if len(rest) == 0 {
+			return true
+		}
+		// Listing modes only. `git branch --list <pattern>` is read-only;
+		// creation/deletion/renaming all have a non-flag argument or a
+		// mutating flag and are rejected here.
+		listing := false
+		for i, a := range lower {
+			switch {
+			case a == "--list" || a == "-l":
+				listing = true
+			case a == "--show-current" || a == "-a" || a == "--all" || a == "-r" || a == "--remotes" || a == "-v" || a == "-vv" || a == "--verbose":
+			case strings.HasPrefix(a, "--contains") || strings.HasPrefix(a, "--no-contains") || strings.HasPrefix(a, "--merged") || strings.HasPrefix(a, "--no-merged") || strings.HasPrefix(a, "--points-at") || strings.HasPrefix(a, "--sort=") || strings.HasPrefix(a, "--format="):
+				listing = true
+			case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--"):
+				// Short combined listing flags such as -av are fine only if
+				// every character is a known read-only branch flag.
+				for _, ch := range a[1:] {
+					if !strings.ContainsRune("alrvg", ch) {
+						return false
+					}
+				}
+			case !strings.HasPrefix(a, "-") && listing:
+				_ = i // pattern consumed by --list
+			default:
+				return false
+			}
+		}
+		return true
+	case "remote":
+		if len(rest) == 0 {
+			return true
+		}
+		switch lower[0] {
+		case "-v", "--verbose", "show", "get-url":
+			return true
+		}
+		return false
+	case "tag":
+		if len(rest) == 0 {
+			return true
+		}
+		switch lower[0] {
+		case "-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort=", "--format=", "-n", "--verify":
+			return true
+		}
+		if strings.HasPrefix(lower[0], "--sort=") || strings.HasPrefix(lower[0], "--format=") || strings.HasPrefix(lower[0], "--contains=") || strings.HasPrefix(lower[0], "--merged=") || strings.HasPrefix(lower[0], "--points-at=") {
+			return true
+		}
+		return false
+	}
+	return false
 }
 
 // DenialGuidance is the guidance text for a deny-list stop — the model

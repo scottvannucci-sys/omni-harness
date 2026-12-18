@@ -1,20 +1,18 @@
 package engine
 
-// Async pre-compaction (v1.1 arc item 2): the summarizer normally stalls a
-// turn for 10-20s exactly when the user is waiting. Instead, when the
-// context estimate crosses ~80% of the keep budget, we kick off a
-// background summarization of the evictable prefix (snapshot semantics).
-// The next compactHistory that actually needs to evict uses the cached
-// summary instantly — provided the history hasn't changed since the
-// snapshot (staleness guard); otherwise the cache is discarded and rebuilt.
+// Async pre-compaction: when the active model-facing view approaches the
+// budget, start one background summary of its completed turns. The cache is
+// per session and is usable only when its snapshot covers exactly the prefix
+// the next compaction evicts.
 
 import (
 	stdctx "context"
 	"fmt"
+	"hash/fnv"
+	"strconv"
 	"strings"
 	"sync"
 
-	hcontext "omni-harness/internal/context"
 	"omni-harness/internal/provider"
 	"omni-harness/internal/session"
 )
@@ -25,46 +23,59 @@ const (
 )
 
 type preCompactState struct {
-	mu         sync.Mutex
-	running    bool
-	watermark  int    // len of the snapshotted evictable prefix
-	contentLen int    // total content length of that prefix (staleness)
-	summary    string // completed summary ("" while running or failed)
+	mu          sync.Mutex
+	running     bool
+	watermark   int    // active-view prefix length represented by the snapshot
+	fingerprint uint64 // digest of the summarized prefix (roles, content, tool calls)
+	summary     string // completed summary ("" while running or failed)
 }
 
-// maybePreCompact kicks off background summarization when the estimate
-// crosses the watermark. Safe to call every step; never blocks.
-func (e *Engine) maybePreCompact(ctx stdctx.Context, l Listener, sess *session.Session, budget int) {
+func (e *Engine) preCompactFor(sess *session.Session) *preCompactState {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	if e.pc == nil {
+		e.pc = map[*session.Session]*preCompactState{}
+	}
+	st := e.pc[sess]
+	if st == nil {
+		st = &preCompactState{}
+		e.pc[sess] = st
+	}
+	return st
+}
+
+// maybePreCompact kicks off background summarization when the estimated
+// prompt is at least 80% of the budget. Safe to call every step; never blocks.
+func (e *Engine) maybePreCompact(ctx stdctx.Context, l Listener, sess *session.Session, active []provider.Message, estimate, budget int) {
 	if e.summarizer == nil || e.windowTokens <= 0 || budget <= 0 {
 		return
 	}
-	estimate := e.calibration().estimate(e.calibration().ratio(), hcontext.MessagesTokens(sess.Messages))
 	if estimate < budget*preCompactFractionNum/preCompactFractionDen {
 		return // comfortably under budget
 	}
 
-	e.pc.mu.Lock()
-	if e.pc.running {
-		e.pc.mu.Unlock()
-		return // one at a time
+	st := e.preCompactFor(sess)
+	st.mu.Lock()
+	if st.running || st.summary != "" {
+		st.mu.Unlock()
+		return // one at a time; reuse a ready summary until consumed/discarded
 	}
-	e.pc.running = true
-	e.pc.summary = ""
-	snapshot := append([]provider.Message(nil), sess.Messages...)
-	snapshot = dropTrailingTurn(snapshot) // summarize only complete turns
-	e.pc.watermark = len(snapshot)
-	e.pc.contentLen = contentLength(snapshot)
-	e.pc.mu.Unlock()
-
+	// Summarize complete turns only: the trailing in-progress turn stays in
+	// the live view. `snapshot` is a private copy.
+	snapshot := append([]provider.Message(nil), active...)
+	snapshot = dropTrailingTurn(snapshot)
 	if len(snapshot) == 0 {
-		e.pc.mu.Lock()
-		e.pc.running = false
-		e.pc.mu.Unlock()
+		st.mu.Unlock()
 		return
 	}
+	st.running = true
+	st.summary = ""
+	st.watermark = len(snapshot)
+	st.fingerprint = prefixFingerprint(snapshot)
+	st.mu.Unlock()
 
+	prev := extractPrevSummaryFrom(active)
 	summarizer := e.summarizer
-	prev := extractPrevSummaryFrom(sess.Messages)
 	go func() {
 		materializer := func(i int) (string, error) {
 			if i < 0 || i >= len(snapshot) {
@@ -73,42 +84,77 @@ func (e *Engine) maybePreCompact(ctx stdctx.Context, l Listener, sess *session.S
 			return snapshot[i].Content, nil
 		}
 		text, err := summarizer.Summarize(ctx, prev, snapshot, materializer)
-		e.pc.mu.Lock()
-		e.pc.running = false
-		ok := err == nil && strings.TrimSpace(text) != ""
-		if ok {
-			e.pc.summary = strings.TrimSpace(text)
+		st.mu.Lock()
+		st.running = false
+		if err == nil && strings.TrimSpace(text) != "" {
+			st.summary = strings.TrimSpace(text)
+		} else {
+			st.watermark = 0
+			st.fingerprint = 0
 		}
-		e.pc.mu.Unlock()
-		if ok && l != nil {
+		st.mu.Unlock()
+		if err == nil && strings.TrimSpace(text) != "" && l != nil {
 			l.PreCompacted(len(snapshot))
 		}
 	}()
 }
 
-// takeCached returns the cached summary if it is fresh for this history:
-// the message count is at least the watermark and the prefix content is
-// byte-identical to the snapshot. Otherwise the cache is stale — discard.
-func (e *Engine) takeCached(sess *session.Session) (string, bool) {
-	e.pc.mu.Lock()
-	defer e.pc.mu.Unlock()
-	if e.pc.summary == "" || e.pc.watermark <= 0 || e.pc.watermark > len(sess.Messages) {
-		return "", false
+// takeCached returns the cached summary only when this session's active view
+// still has an identical prefix at the snapshot watermark. The caller also
+// verifies that the eviction boundary equals that watermark.
+func (e *Engine) takeCached(sess *session.Session, active []provider.Message) (string, int, bool) {
+	st := e.preCompactFor(sess)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.summary == "" || st.running || st.watermark <= 0 || st.watermark > len(active) {
+		return "", 0, false
 	}
-	if contentLength(sess.Messages[:e.pc.watermark]) != e.pc.contentLen {
-		return "", false // history changed under the summarizer
+	if prefixFingerprint(active[:st.watermark]) != st.fingerprint {
+		// The summarized prefix was edited/replaced; never apply stale facts.
+		st.summary, st.watermark, st.fingerprint = "", 0, 0
+		return "", 0, false
 	}
-	s := e.pc.summary
-	e.pc.summary = ""
-	return s, true
+	summary, watermark := st.summary, st.watermark
+	st.summary, st.watermark, st.fingerprint = "", 0, 0
+	return summary, watermark, true
 }
 
-func contentLength(msgs []provider.Message) int {
-	n := 0
-	for _, m := range msgs {
-		n += len(m.Content)
+// discardCached drops a ready summary that cannot be applied at the current
+// eviction boundary.
+func (e *Engine) discardCached(sess *session.Session) {
+	st := e.preCompactFor(sess)
+	st.mu.Lock()
+	if !st.running {
+		st.summary, st.watermark, st.fingerprint = "", 0, 0
 	}
-	return n
+	st.mu.Unlock()
+}
+
+// prefixFingerprint hashes every field that affects what was summarized:
+// roles, content, and complete tool-call data (IDs, names, arguments).
+func prefixFingerprint(msgs []provider.Message) uint64 {
+	h := fnv.New64a()
+	write := func(s string) {
+		_, _ = h.Write([]byte(strconv.Itoa(len(s))))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{0})
+	}
+	for _, m := range msgs {
+		write(string(m.Role))
+		write(m.Content)
+		write(m.ToolCallID)
+		write(m.ToolName)
+		for _, tc := range m.ToolCalls {
+			write(tc.ID)
+			write(tc.Name)
+			write(string(tc.Args))
+			write(tc.ParseErr)
+			write(tc.RawArgs)
+		}
+		write("|")
+	}
+	return h.Sum64()
 }
 
 // dropTrailingTurn removes trailing messages so the summary covers only

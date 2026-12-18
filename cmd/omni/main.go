@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	hcontext "omni-harness/internal/context"
 	"omni-harness/internal/engine"
 	"omni-harness/internal/mcp"
 	"omni-harness/internal/obs"
@@ -68,7 +69,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Print(`omni — a local-first agent harness (v0.3)
+	fmt.Print(`omni — a local-first agent harness (v1.1)
 
 Usage:
   omni run "task"          Run one task with the agent and print the result
@@ -79,15 +80,19 @@ Usage:
   omni chat -resume <id>   Start the REPL from a saved session
   omni serve               Speak the omni JSON-RPC protocol on stdio
   omni serve --socket <p>  ... or on a Unix-domain socket for TUI/GUI clients
+  omni serve --tcp <addr>  ... loopback TCP for omni-tui (no HTTP auth; keep it local)
+  omni serve --http <addr> ... web GUI + HTTP RPC with token auth (use https for remote access)
   omni ipc-client          Scriptable protocol client (debug/verification)
   omni sessions            List saved sessions
   omni sessions -grep ...  ... only those whose transcript matches all terms
+  omni sessions -prune N [-yes]   Dry-run/delete transcripts older than N days
   omni run -resume <id> -fork-at <n>   Branch from message n into a new session
   omni eval                Run scenario evals from evals/*.json
   omni init                Write a starter config (~/.omni-harness/config.json)
   omni doctor              Diagnose endpoint, model, context, safety setup
   omni version             Print the version
   omni models              List models served at the endpoint
+  omni config check        Validate the effective configuration
 
 Configuration (first match wins: env > ~/.omni-harness/config.json > defaults):
   OMNI_BASE_URL        OpenAI-dialect endpoint (default http://192.168.50.206:8888/v1)
@@ -108,17 +113,30 @@ Interrupting with Ctrl-C keeps the transcript written so far.
 // reference first (v1.1 secret hygiene: the config stores api_key_ref, the
 // real key lives in the Windows Credential Manager / OMNI_SECRET_<NAME>).
 // A missing credential fails construction with actionable guidance.
-func newProvider(c cfg) provider.Provider {
+// effectiveCredential returns a copy of c with its credential reference
+// resolved. The reference itself stays on the persisted config; callers that
+// only need an ephemeral provider (engine construction, probes) use this copy
+// so the OpenAI adapter, summarizer, discovery, and profiler all see the same
+// effective key.
+func effectiveCredential(c cfg, warn bool) cfg {
 	if c.APIKeyRef != "" {
 		key, err := secrets.Read(c.APIKeyRef)
 		if err != nil {
 			// fail soft: build the provider without a key (endpoints that
 			// need one will return 401, and the log carries the guidance)
-			fmt.Fprintf(os.Stderr, "note: %v — requests may be rejected until the credential exists\n", err)
+			if warn {
+				fmt.Fprintf(os.Stderr, "note: %v — requests may be rejected until the credential exists\n", err)
+			}
 		} else {
 			c.APIKey = key
 		}
 	}
+	return c
+}
+
+// newProviderFromConfig constructs an adapter from already-resolved
+// configuration (APIKey holds the effective key). It never touches the vault.
+func newProviderFromConfig(c cfg) provider.Provider {
 	if c.Backend == "ollama" {
 		return provider.NewOllama(provider.OllamaConfig{
 			BaseURL: c.BaseURL,
@@ -126,6 +144,11 @@ func newProvider(c cfg) provider.Provider {
 		})
 	}
 	return provider.NewOpenAI(c.OpenAIConfig)
+}
+
+// newProvider resolves a credential reference at most once per construction.
+func newProvider(c cfg) provider.Provider {
+	return newProviderFromConfig(effectiveCredential(c, true))
 }
 
 // engineSampler returns an mcp.SampleFunc backed by the engine's provider:
@@ -154,9 +177,19 @@ func engineSampler(eng *engine.Engine, server string) mcp.SampleFunc {
 		if len(msgs) == 0 {
 			return "", fmt.Errorf("sampling request carried no messages")
 		}
-		stream, err := eng.Provider.Stream(context.Background(), msgs, nil)
+		sampleCtx, cancel := context.WithCancel(context.Background())
+		defer cancel() // stop the provider stream if we return early at the cap
+		stream, err := eng.Provider.Stream(sampleCtx, msgs, nil)
 		if err != nil {
 			return "", err
+		}
+		inputEstimate := hcontext.MessagesTokens(msgs)
+		reported := false
+		report := func(in, out int) {
+			if !reported {
+				reported = true
+				eng.ReportUsage(in, out)
+			}
 		}
 		var text string
 		for ev := range stream {
@@ -165,14 +198,24 @@ func engineSampler(eng *engine.Engine, server string) mcp.SampleFunc {
 				text += ev.Text
 				if len(text) > maxTok*4 { // ~chars cap; provider has no maxTokens knob
 					text = text[:maxTok*4]
+					// No terminal usage frame was received; charge a bounded
+					// estimate so server-initiated sampling is not free.
+					report(inputEstimate, len(text)/4)
 					return text, nil
 				}
 			case provider.EventDone:
+				if ev.Usage != nil {
+					report(ev.Usage.InputTokens, ev.Usage.OutputTokens)
+				} else {
+					report(inputEstimate, len(strings.TrimSpace(text))/4)
+				}
 				return strings.TrimSpace(text), nil
 			case provider.EventError:
+				report(inputEstimate, len(text)/4)
 				return "", ev.Err
 			}
 		}
+		report(inputEstimate, len(strings.TrimSpace(text))/4)
 		return strings.TrimSpace(text), nil
 	}
 }
@@ -190,6 +233,11 @@ func samplingSuffix(on bool) string {
 // command deny-list always active. Callers set the approver (auto-approve
 // for headless, interactive/IPC flows otherwise).
 func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
+	// Resolve the vault reference once here so the provider, summarizer, and
+	// context-window discovery all use the same effective credential. The
+	// reference is not passed into the engine as a literal key.
+	ec := effectiveCredential(c, true)
+	ec.APIKeyRef = ""
 	dl, err := tools.NewDenyList(c.denyPatterns)
 	if err != nil {
 		return nil, err
@@ -207,7 +255,7 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 		return nil, err
 	}
 	eng := &engine.Engine{
-		Provider: newProvider(c),
+		Provider: newProviderFromConfig(ec),
 		Tools:    reg,
 		Cfg:      engine.Config{MaxSteps: maxSteps, MaxToolOutputBytes: c.maxOutput, ReviewEdits: c.reviewEdits, DefaultAllowReadonly: c.defaultAllowReadonly, MaxTurnTokens: c.maxTurnTokens},
 	}
@@ -270,12 +318,16 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 		}
 		fmt.Fprintf(os.Stderr, "▸ mcp %s: %d tool(s)%s: %s\n", name, len(names), samplingSuffix(sc.Sampling), strings.Join(names, ", "))
 	}
-	eng.SetContextWindow(discoverContextWindow(c), c.reserveOutput)
+	eng.SetContextWindow(discoverContextWindow(ec), ec.reserveOutput)
 	// structured event log (v1.1 production round): .omni/events.jsonl,
 	// OMNI_EVENTS=0 disables
 	eng.SetEventLog(obs.New(filepath.Join(workDir, ".omni", "events.jsonl"),
 		os.Getenv("OMNI_EVENTS") == "0"))
-	eng.SetSummarizer(engine.NewRawSummarizer(c.OpenAIConfig))
+	// Model-written summaries use whichever provider adapter is active
+	// (OpenAI-dialect CompleteRaw or Ollama /api/chat stream:false). If a
+	// custom provider cannot do raw completions, SetSummarizer(nil) leaves the
+	// deterministic naive fallback in place instead of guessing an endpoint.
+	eng.SetSummarizer(engine.NewProviderSummarizer(eng.Provider))
 	// skills: workspace skills/ shadows user-level ~/.omni-harness/skills
 	// (catalog joins the prompt AND load_skill joins the registry — a catalog
 	// without its tool sends the model hunting through the filesystem)
@@ -310,6 +362,7 @@ func newEngineFor(c cfg, workDir string, maxSteps int) (*engine.Engine, error) {
 // the first model's context_length. Failures return 0 (compaction disabled)
 // with a note on stderr — never fatal.
 func discoverContextWindow(c cfg) int {
+	c = effectiveCredential(c, false)
 	if c.contextWindow > 0 {
 		return c.contextWindow
 	}
@@ -346,6 +399,7 @@ func discoverContextWindow(c cfg) int {
 
 // discoverOllamaContextWindow asks /api/show for the model's context length.
 func discoverOllamaContextWindow(c cfg) int {
+	c = effectiveCredential(c, false)
 	payload := fmt.Sprintf(`{"model":%q}`, c.Model)
 	resp, err := (&http.Client{Timeout: 10 * time.Second}).Post(
 		strings.TrimRight(c.BaseURL, "/")+"/api/show", "application/json", strings.NewReader(payload))
@@ -376,6 +430,7 @@ func discoverOllamaContextWindow(c cfg) int {
 // resolveModel fills in the model id from the endpoint when unset:
 // /v1/models for the OpenAI dialect, /api/tags for Ollama.
 func resolveModel(c cfg) (string, error) {
+	c = effectiveCredential(c, false)
 	if c.Model != "" {
 		return c.Model, nil
 	}
@@ -412,6 +467,7 @@ func resolveModel(c cfg) (string, error) {
 // resolveOllamaModel picks the first model from /api/tags, preferring ones
 // known to handle tool calling well.
 func resolveOllamaModel(c cfg) (string, error) {
+	c = effectiveCredential(c, false)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/api/tags", nil)
 	if err != nil {
 		return "", err
@@ -614,6 +670,7 @@ func sessionsCmd(args []string) error {
 
 func modelsCmd(args []string) error {
 	c := loadConfig()
+	c = effectiveCredential(c, false)
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/models", nil)
 	key := c.APIKey
 	if key == "" {

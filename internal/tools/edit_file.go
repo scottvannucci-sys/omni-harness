@@ -74,7 +74,17 @@ func (t EditFile) Exec(ctx stdctx.Context, raw json.RawMessage) (string, error) 
 		return "", fmt.Errorf("edit_file: %v", err)
 	}
 	content := string(data)
-	count := strings.Count(content, a.OldString)
+	// read_file displays LF-normalized lines even for Windows CRLF files, so
+	// the model copies LF snippets. Match in the same normalized space and
+	// restore the file's original CRLF style on write.
+	crlf := strings.Contains(content, "\r\n")
+	normalized := content
+	if crlf {
+		normalized = strings.ReplaceAll(content, "\r\n", "\n")
+	}
+	oldString := strings.ReplaceAll(a.OldString, "\r\n", "\n")
+	newString := strings.ReplaceAll(a.NewString, "\r\n", "\n")
+	count := strings.Count(normalized, oldString)
 	switch {
 	case count == 0:
 		return "", fmt.Errorf("edit_file: old_string not found in %s — re-read the file; the content may have changed or the match must be byte-for-byte (check whitespace and line endings)", a.Path)
@@ -82,7 +92,10 @@ func (t EditFile) Exec(ctx stdctx.Context, raw json.RawMessage) (string, error) 
 		return "", fmt.Errorf("edit_file: old_string appears %d times in %s — include more surrounding lines to make it unique, or pass replace_all:true to change all %d occurrences", count, a.Path, count)
 	}
 
-	newContent := strings.ReplaceAll(content, a.OldString, a.NewString)
+	newContent := strings.ReplaceAll(normalized, oldString, newString)
+	if crlf {
+		newContent = strings.ReplaceAll(newContent, "\n", "\r\n")
+	}
 	if err := os.WriteFile(abs, []byte(newContent), 0o644); err != nil {
 		return "", fmt.Errorf("edit_file: %v", err)
 	}

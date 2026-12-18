@@ -85,9 +85,14 @@ fn run_tui(
     addr: &str,
 ) -> Result<(), String> {
     let session_id = app::pick_session(terminal, &client)?;
-    let snapshot = client.snapshot(&session_id).ok().map(|v| {
-        v.get("snapshot").cloned().unwrap_or(v)
-    });
+    // Filter broadcast notifications to this session before any turn begins.
+    client.set_active_session(&session_id);
+    // Resume opens a saved session on the server (and is harmless for a
+    // freshly created one); snapshot alone only works for already-open ids.
+    let resumed = client
+        .session_resume(&session_id)
+        .map_err(|e| format!("resume session {session_id}: {e}"))?;
+    let snapshot = resumed.get("snapshot").cloned();
     let mut app = App::new(client, session_id, snapshot, model.to_string());
     let mut history: Vec<String> = Vec::new(); // submitted prompts, oldest first
     let mut history_pos: usize = 0; // 0 = not browsing
@@ -108,7 +113,7 @@ fn run_tui(
                 match (k.code, k.modifiers) {
                     (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                         if app.turn_running {
-                            let _ = app.client.turn_interrupt();
+                            let _ = app.client.turn_interrupt(&app.session_id);
                             app.push("▸", "interrupting at the next tool boundary…", true);
                         } else {
                             return Ok(());

@@ -37,13 +37,15 @@ type fileConfig struct {
 		ShowReasoning bool `json:"show_reasoning"`
 	} `json:"ui"`
 	Agents struct {
-		MaxWorkers          int     `json:"max_workers"`            // concurrent board workers (v1.1)
-		AutoPickup          bool    `json:"auto_pickup"`            // workers claim new todo cards automatically (v1.1)
-		WorkerMaxTurnTokens int     `json:"worker_max_turn_tokens"` // per-worker output budget (0 = engine default)
-		WorkerMaxSteps      int     `json:"worker_max_steps"`       // per-worker step cap (0 = engine default)
-		DailyTokenCap       int     `json:"daily_token_cap"`        // aggregate tokens/day (0 = unlimited, v1.1)
-		ClaimTimeoutMinutes int     `json:"claim_timeout_minutes"`  // stale board claim auto-release (default 30 via defaults, 0 = off)
-		PricePerMTok        float64 `json:"price_per_mtok"`         // cost display for spend (v1.1)
+		// Pointers distinguish an omitted field (keep default) from an
+		// explicit zero, which is meaningful for every knob below.
+		MaxWorkers          *int    `json:"max_workers,omitempty"`            // concurrent board workers (v1.1); 0 = no new spawns
+		AutoPickup          bool    `json:"auto_pickup"`                      // workers claim new todo cards automatically (v1.1)
+		WorkerMaxTurnTokens *int    `json:"worker_max_turn_tokens,omitempty"` // per-worker output budget (0 = engine default)
+		WorkerMaxSteps      *int    `json:"worker_max_steps,omitempty"`       // per-worker step cap (0 = engine default)
+		DailyTokenCap       *int    `json:"daily_token_cap,omitempty"`        // aggregate tokens/day (0 = unlimited, v1.1)
+		ClaimTimeoutMinutes *int    `json:"claim_timeout_minutes,omitempty"`  // stale board claim auto-release (default 30, 0 = off)
+		PricePerMTok        float64 `json:"price_per_mtok"`                   // cost display for spend (v1.1)
 		Presets             map[string]struct {
 			Task   string `json:"task"`             // task template text
 			Model  string `json:"model,omitempty"`  // model profile name (optional)
@@ -227,7 +229,9 @@ func loadConfig() cfg {
 					c.sandboxMemMB = *fc.Safety.MaxProcessMemoryMB
 				}
 				for name, s := range fc.MCP {
-					if s.Command == "" {
+					// Remote HTTP servers are URL-only; stdio servers need a
+					// command. Reject neither/both ambiguity at load time.
+					if strings.TrimSpace(s.URL) == "" && strings.TrimSpace(s.Command) == "" {
 						continue
 					}
 					if c.mcpServers == nil {
@@ -265,23 +269,23 @@ func loadConfig() cfg {
 				if fc.Engine.MaxTurnTokens > 0 {
 					c.maxTurnTokens = fc.Engine.MaxTurnTokens
 				}
-				if fc.Agents.MaxWorkers > 0 {
-					c.maxWorkers = fc.Agents.MaxWorkers
+				if fc.Agents.MaxWorkers != nil {
+					c.maxWorkers = *fc.Agents.MaxWorkers
 				}
 				if fc.Agents.AutoPickup {
 					c.autoPickup = true
 				}
-				if fc.Agents.WorkerMaxTurnTokens > 0 {
-					c.workerMaxTurnTokens = fc.Agents.WorkerMaxTurnTokens
+				if fc.Agents.WorkerMaxTurnTokens != nil {
+					c.workerMaxTurnTokens = *fc.Agents.WorkerMaxTurnTokens
 				}
-				if fc.Agents.WorkerMaxSteps > 0 {
-					c.workerMaxSteps = fc.Agents.WorkerMaxSteps
+				if fc.Agents.WorkerMaxSteps != nil {
+					c.workerMaxSteps = *fc.Agents.WorkerMaxSteps
 				}
-				if fc.Agents.DailyTokenCap > 0 {
-					c.dailyTokenCap = fc.Agents.DailyTokenCap
+				if fc.Agents.DailyTokenCap != nil {
+					c.dailyTokenCap = *fc.Agents.DailyTokenCap
 				}
-				if fc.Agents.ClaimTimeoutMinutes > 0 {
-					c.claimTimeoutMinutes = fc.Agents.ClaimTimeoutMinutes
+				if fc.Agents.ClaimTimeoutMinutes != nil {
+					c.claimTimeoutMinutes = *fc.Agents.ClaimTimeoutMinutes
 				}
 				if fc.Agents.PricePerMTok > 0 {
 					c.pricePerMTok = fc.Agents.PricePerMTok

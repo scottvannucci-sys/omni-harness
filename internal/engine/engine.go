@@ -7,6 +7,7 @@ import (
 	stdctx "context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"omni-harness/internal/board"
@@ -91,23 +92,39 @@ type Engine struct {
 	// safety (v0.4); see approval.go — nil approver means headless
 	// default-deny for approval-required tools
 	approver Approver
-	grants   map[string]bool
+	// stateMu guards the per-session approval grants and the pre-compaction
+	// registry. One Engine serves many concurrent sessions in serve, so
+	// mutable state must never be an unguarded map or shared slot.
+	stateMu sync.Mutex
+	grants  map[string]bool
 
 	// depth (v0.6); see subagent.go
 	subagentCfg *SubagentConfig
 	skillStore  *tools.SkillStore
 
 	// telemetry (v1.0); see usage.go
-	usage usageState
+	usageMu sync.Mutex
+	usage   usageState
 
 	// async pre-compaction (v1.1); see precompact.go
-	pc preCompactState
+	// Both registries are keyed by the live *session.Session, so concurrent
+	// sessions never share a summary cache or a compacted view.
+	pc    map[*session.Session]*preCompactState
+	views map[*session.Session]*sessionView
 
 	// structured event log (v1.1 production round; nil = disabled)
 	events *obs.Logger
 
 	// always-on instructions (omni.md / user instructions.md, v1.1)
 	instructions string
+
+	// usageHook reports internal provider usage not attached to a user
+	// session (summarizer calls, task children, MCP server-initiated
+	// sampling). serve wires it to the workspace's daily spend tracker.
+	usageHook func(inputTokens, outputTokens int)
+
+	cfgOnce sync.Once
+	calOnce sync.Once
 }
 
 // SetInstructions installs always-on system-prompt guidance (loaded by the
@@ -125,6 +142,26 @@ func boardSummary(workDir string) string {
 
 // SetEventLog installs the structured event logger (nil disables).
 func (e *Engine) SetEventLog(l *obs.Logger) { e.events = l }
+
+// SetUsageHook installs the callback for auxiliary provider usage.
+func (e *Engine) SetUsageHook(f func(inputTokens, outputTokens int)) {
+	e.stateMu.Lock()
+	e.usageHook = f
+	e.stateMu.Unlock()
+}
+
+// ReportUsage forwards auxiliary token usage to the installed hook.
+func (e *Engine) ReportUsage(inputTokens, outputTokens int) {
+	if inputTokens <= 0 && outputTokens <= 0 {
+		return
+	}
+	e.stateMu.Lock()
+	f := e.usageHook
+	e.stateMu.Unlock()
+	if f != nil {
+		f(inputTokens, outputTokens)
+	}
+}
 
 // Events returns the logger for callers outside the engine (nil-safe).
 func (e *Engine) Events() *obs.Logger { return e.events }
@@ -168,6 +205,7 @@ type TurnOpts struct {
 
 // RunTurn is the full turn loop with per-turn overrides and event logging.
 func (e *Engine) RunTurn(opts TurnOpts, l Listener, ctx stdctx.Context, sess *session.Session, userText string) error {
+	e.cfgOnce.Do(func() { e.Cfg.defaults() })
 	p := opts.Provider
 	if p == nil {
 		p = e.Provider
@@ -199,8 +237,7 @@ func (e *Engine) RunTurn(opts TurnOpts, l Listener, ctx stdctx.Context, sess *se
 }
 
 func (e *Engine) runTurn(p provider.Provider, maxSteps, maxTurnTokens int, effort string, l Listener, ctx stdctx.Context, sess *session.Session, userText string) error {
-	e.Cfg.defaults()
-
+	ctx = withSessionID(ctx, sess.ID)
 	if err := sess.Append(provider.Message{Role: provider.RoleUser, Content: userText}); err != nil {
 		return fmt.Errorf("session write failed: %v", err)
 	}
@@ -244,40 +281,110 @@ func (e *Engine) runTurn(p provider.Provider, maxSteps, maxTurnTokens int, effor
 		if err != nil {
 			return err // adapter errors are already in the guidance register
 		}
-		assistant, err := e.consume(ctx, l, stream, msgs)
+		assistant, err := e.consume(ctx, l, stream, msgs, maxTurnTokens)
 		if err != nil || ctx.Err() != nil {
 			// Preserve any partial output before surfacing the failure.
 			if assistant.Content != "" || len(assistant.ToolCalls) > 0 {
 				assistant.Meta.Interrupted = ctx.Err() != nil
-				sess.Append(assistant)
+				normalizeToolCallIDs(&assistant)
+				if aerr := sess.Append(assistant); aerr != nil {
+					return fmt.Errorf("session write failed: %v", aerr)
+				}
+				if ctx.Err() != nil {
+					// Provider-valid transcript invariant: every assistant
+					// tool_call must have a matching tool result, even when
+					// cancellation arrived before dispatch.
+					if terr := e.appendCancelledToolResults(l, sess, assistant.ToolCalls, 0); terr != nil {
+						return terr
+					}
+				}
 			}
 			if ctx.Err() != nil {
 				return ErrInterrupted
 			}
 			return err
 		}
-		if sess.Append(assistant) != nil {
-			return fmt.Errorf("session write failed")
+		normalizeToolCallIDs(&assistant)
+		if aerr := sess.Append(assistant); aerr != nil {
+			return fmt.Errorf("session write failed: %v", aerr)
 		}
 		turnOut += assistant.Meta.OutputTokens
 		e.observeStep(l, system, toolNames, msgs, assistant.Meta, stepStart)
 
+		// Enforce the effective budget (which may be a per-worker override)
+		// before executing tools or declaring the turn complete. Checking
+		// only at the top of the next iteration let an oversized final
+		// answer return success and let an oversized tool step run anyway.
+		if maxTurnTokens > 0 && turnOut >= maxTurnTokens {
+			return fmt.Errorf("%w: %d of %d tokens used", ErrTurnBudget, turnOut, maxTurnTokens)
+		}
 		if len(assistant.ToolCalls) == 0 {
 			return nil // final answer
 		}
 
 		// v0.0: dispatch sequentially — result order matches call order by
 		// construction. Parallel dispatch with ordered appends lands in v0.1.
-		for _, call := range assistant.ToolCalls {
+		for i, call := range assistant.ToolCalls {
+			if ctx.Err() != nil {
+				if terr := e.appendCancelledToolResults(l, sess, assistant.ToolCalls, i); terr != nil {
+					return terr
+				}
+				return ErrInterrupted
+			}
 			if err := e.execCall(ctx, l, sess, call); err != nil {
 				return err
 			}
-			if ctx.Err() != nil {
-				return ErrInterrupted
-			}
+		}
+		if ctx.Err() != nil {
+			return ErrInterrupted
 		}
 	}
 	return ErrMaxSteps
+}
+
+type sessionIDContextKey struct{}
+
+func withSessionID(ctx stdctx.Context, id string) stdctx.Context {
+	return stdctx.WithValue(ctx, sessionIDContextKey{}, id)
+}
+
+func sessionIDFromContext(ctx stdctx.Context) string {
+	id, _ := ctx.Value(sessionIDContextKey{}).(string)
+	return id
+}
+
+// normalizeToolCallIDs gives provider-compatible ids to calls that arrived
+// without one. This must happen before the assistant message is persisted so
+// the assistant's tool_calls ids and the following tool results agree.
+func normalizeToolCallIDs(msg *provider.Message) {
+	for i := range msg.ToolCalls {
+		if msg.ToolCalls[i].ID == "" {
+			msg.ToolCalls[i].ID = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), i)
+		}
+	}
+}
+
+const interruptedToolGuidance = "Error: the turn was interrupted before this tool call ran — it was NOT executed. Re-issue it in a later turn if it is still needed."
+
+// appendCancelledToolResults answers tool calls from start onward when a turn
+// is interrupted. Without these messages the persisted transcript ends with
+// an assistant tool_calls round and the next provider request is rejected.
+func (e *Engine) appendCancelledToolResults(l Listener, sess *session.Session, calls []provider.ToolCall, start int) error {
+	for _, call := range calls[start:] {
+		if l != nil {
+			l.ToolResult(call, interruptedToolGuidance, 0)
+		}
+		if err := sess.Append(provider.Message{
+			Role:       provider.RoleTool,
+			Content:    interruptedToolGuidance,
+			ToolCallID: call.ID,
+			ToolName:   call.Name,
+			Meta:       &provider.Meta{At: time.Now(), Denied: true},
+		}); err != nil {
+			return fmt.Errorf("session write failed: %v", err)
+		}
+	}
+	return nil
 }
 
 // consume streams one model response into an assistant message. sent is the
@@ -285,7 +392,7 @@ func (e *Engine) runTurn(p provider.Provider, maxSteps, maxTurnTokens int, effor
 // While streaming, an approximate in-flight guard (chars/4 ≈ tokens) aborts
 // a runaway response mid-generation when MaxTurnTokens is set — the loop-
 // level exact check alone can't stop a single oversized step.
-func (e *Engine) consume(ctx stdctx.Context, l Listener, stream <-chan provider.Event, sent []provider.Message) (provider.Message, error) {
+func (e *Engine) consume(ctx stdctx.Context, l Listener, stream <-chan provider.Event, sent []provider.Message, maxTurnTokens int) (provider.Message, error) {
 	var (
 		content   string
 		reasoning string
@@ -300,15 +407,22 @@ func (e *Engine) consume(ctx stdctx.Context, l Listener, stream <-chan provider.
 		case provider.EventDelta:
 			content += ev.Text
 			chars += len(ev.Text)
-			if e.Cfg.MaxTurnTokens > 0 && chars/4 >= e.Cfg.MaxTurnTokens {
+			if maxTurnTokens > 0 && chars/4 >= maxTurnTokens {
 				msg.Content = content
-				return msg, fmt.Errorf("%w: response exceeded ~%d tokens while streaming (partial text kept)", ErrTurnBudget, e.Cfg.MaxTurnTokens)
+				msg.Meta.Reasoning = reasoning
+				return msg, fmt.Errorf("%w: response exceeded ~%d tokens while streaming (partial text kept)", ErrTurnBudget, maxTurnTokens)
 			}
 			if l != nil {
 				l.Delta(ev.Text)
 			}
 		case provider.EventReasoning:
 			reasoning += ev.Text
+			chars += len(ev.Text)
+			if maxTurnTokens > 0 && chars/4 >= maxTurnTokens {
+				msg.Content = content
+				msg.Meta.Reasoning = reasoning
+				return msg, fmt.Errorf("%w: response exceeded ~%d tokens while streaming (partial text kept)", ErrTurnBudget, maxTurnTokens)
+			}
 			if l != nil {
 				l.Reasoning(ev.Text)
 			}

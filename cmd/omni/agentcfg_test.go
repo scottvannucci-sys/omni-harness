@@ -141,7 +141,7 @@ func TestSpawnDetachedHonorsPresetProfileAndEffort(t *testing.T) {
 	})
 	_ = effortProvider
 
-	if _, rpcErr := h.spawnDetached("run the nightly summary", "test-agent", "nightly"); rpcErr != nil {
+	if _, rpcErr := h.spawnDetached("run the nightly summary", "test-agent", "nightly", ""); rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
 	// wait for the detached turn to finish
@@ -167,6 +167,61 @@ func TestSpawnDetachedHonorsPresetProfileAndEffort(t *testing.T) {
 	// the preset path replaced the engine provider with a fresh one built
 	// from the profile (behavioral check: spawn succeeded end-to-end); the
 	// effort seam is covered by normalizeEffort + StreamWithEffort unit paths
+}
+
+func TestSpawnDetachedAppliesPresetAndRequestedEffort(t *testing.T) {
+	h, _ := testServeHandler(t, []provider.FakeStep{})
+	h.mu.Lock()
+	h.cfg.maxWorkers = 3
+	h.cfg.agentPresets = map[string]agentPreset{"nightly": {Task: "run the nightly summary", Effort: "high"}}
+	h.mu.Unlock()
+	var gotEffort string
+	h.activeWS().engine.Provider = &effortCapture{
+		inner: &provider.Fake{Steps: []provider.FakeStep{
+			{Deltas: []provider.FakeDelta{{Text: "first done"}}},
+			{Deltas: []provider.FakeDelta{{Text: "second done"}}},
+		}},
+		seen: &gotEffort,
+	}
+	t.Cleanup(func() {
+		h.Interrupt()
+		closeHandlerSessions(t, h)
+	})
+	waitIdle := func() {
+		deadline := time.Now().Add(5 * time.Second)
+		ws := h.activeWS()
+		for time.Now().Before(deadline) {
+			h.mu.Lock()
+			running := 0
+			for _, st := range ws.open {
+				if st.activeRunning {
+					running++
+				}
+			}
+			h.mu.Unlock()
+			if running == 0 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("detached turn never finished")
+	}
+	// Preset effort overrides the dropdown.
+	if _, rpcErr := h.spawnDetached("nightly task", "test-agent", "nightly", "low"); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	waitIdle()
+	if gotEffort != "high" {
+		t.Fatalf("preset effort was not applied: got %q, want high", gotEffort)
+	}
+	// With no preset, the per-spawn reasoning selection reaches the provider.
+	if _, rpcErr := h.spawnDetached("ad-hoc task", "test-agent", "", "low"); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	waitIdle()
+	if gotEffort != "low" {
+		t.Fatalf("requested effort was not applied: got %q, want low", gotEffort)
+	}
 }
 
 // effortCapture implements provider.Provider + EffortProvider, recording

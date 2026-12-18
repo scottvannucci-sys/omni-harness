@@ -68,8 +68,6 @@ func (t ReadFile) Exec(ctx context.Context, raw json.RawMessage) (string, error)
 		}
 		return "", fmt.Errorf("read_file: %v", err)
 	}
-	t.env.MarkRead(abs)
-
 	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	first, last := 1, len(lines)
 	if a.Offset > 1 {
@@ -80,6 +78,11 @@ func (t ReadFile) Exec(ctx context.Context, raw json.RawMessage) (string, error)
 	}
 	if first > len(lines) {
 		return fmt.Sprintf("read_file: %s has %d lines; offset %d is past the end", a.Path, len(lines), first), nil
+	}
+	// Only a read that covers the entire file unlocks later whole-file edits.
+	// A partial window is useful context, not proof the model saw the rest.
+	if first == 1 && last >= len(lines) {
+		t.env.MarkRead(abs)
 	}
 
 	var b strings.Builder

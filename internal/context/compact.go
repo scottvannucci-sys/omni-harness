@@ -74,6 +74,50 @@ func CompactWithSummary(
 	return out, nil
 }
 
+// EvictionStart returns the boundary that Compact would evict to keep the
+// newest suffix within keepRecentTokens, or 0 when nothing is safely
+// evictable. It is exported so the engine can verify that a cached async
+// summary covers exactly the span being evicted.
+func EvictionStart(msgs []provider.Message, keepRecentTokens int, est func(provider.Message) int) int {
+	if len(msgs) == 0 || keepRecentTokens <= 0 {
+		return 0
+	}
+	tok := make([]int, len(msgs))
+	total := 0
+	for i, m := range msgs {
+		tok[i] = est(m)
+		total += tok[i]
+	}
+	if total <= keepRecentTokens {
+		return 0
+	}
+	suffix := make([]int, len(msgs)+1)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		suffix[i] = suffix[i+1] + tok[i]
+	}
+	start := pickBoundary(msgs, suffix, keepRecentTokens, isUserTurn)
+	if start <= 0 {
+		start = pickBoundary(msgs, suffix, keepRecentTokens, isStepBoundary)
+	}
+	return start
+}
+
+// CompactAtBoundary replaces msgs[:start] with a summary message. start must
+// be a boundary already validated by the caller (usually EvictionStart).
+func CompactAtBoundary(msgs []provider.Message, start int, summary string) []provider.Message {
+	if start <= 0 || start >= len(msgs) {
+		return msgs
+	}
+	text := strings.TrimSpace(summary)
+	if text == "" {
+		text = naiveSummary(msgs[:start])
+	}
+	out := make([]provider.Message, 0, len(msgs)-start+1)
+	out = append(out, summaryMessage(text))
+	out = append(out, msgs[start:]...)
+	return out
+}
+
 // Compact returns the compacted history. est reports per-message tokens
 // (calibrated by the engine). When nothing needs eviction, msgs returns
 // unchanged. The returned error is non-nil only on context cancellation —

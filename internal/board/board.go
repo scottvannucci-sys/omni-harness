@@ -1,7 +1,12 @@
 // Package board implements the kanban board (docs/specs/board.md): a
 // file-backed card list per workspace at <workspace>/.omni/board.json.
-// File-backed (not SQLite) keeps it greppable, diffable, and
-// zero-dependency; concurrency uses a mutex plus write-temp-rename.
+// File-backed (not SQLite) keeps it greppable, diffable, zero-dependency.
+//
+// Concurrency: a mutex is scoped to the canonical board path, not to one
+// Board value. Every mutation reloads the file under that lock, changes one
+// card, and atomically replaces the file; two independently loaded Board
+// handles (tools, workers, GUI RPCs) therefore cannot overwrite each other's
+// cards or reuse the same c-NNN id.
 package board
 
 import (
@@ -13,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"omni-harness/internal/filelock"
 )
 
 // Columns are the board's fixed stages.
@@ -34,46 +41,81 @@ type boardFile struct {
 	Cards []Card `json:"cards"`
 }
 
-// Board is one workspace's card list.
+// pathLocks holds one mutex per canonical board path for this process.
+var pathLocks sync.Map // string -> *sync.Mutex
+
+func lockFor(path string) *sync.Mutex {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	key := strings.ToLower(filepath.Clean(abs))
+	mu, _ := pathLocks.LoadOrStore(key, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+// Board is a handle to one workspace's card list.
 type Board struct {
-	mu    sync.Mutex
-	path  string
-	cards []Card
+	mu     sync.Mutex // guards cards + onChange fields only
+	path   string
+	fileMu *sync.Mutex // canonical path lock (shared by all handles)
+	cards  []Card
 	// onChange fires after every successful mutation (GUI refresh hook);
-	// set via SetOnChange. Called without the mutex held.
+	// called without any lock held.
 	onChange func()
 }
 
 // Path returns the canonical board path for a workspace.
 func Path(workDir string) string { return filepath.Join(workDir, ".omni", "board.json") }
 
-// Load reads (or initializes) the board at workDir.
-func Load(workDir string) (*Board, error) {
-	b := &Board{path: Path(workDir)}
-	data, err := os.ReadFile(b.path)
+func readCards(path string) ([]Card, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return b, nil // empty board
+			return nil, nil
 		}
 		return nil, err
 	}
 	var f boardFile
 	if err := json.Unmarshal(data, &f); err != nil {
-		// a torn tail (kill mid-write) keeps the readable prefix like sessions
-		return b, nil
+		// Never silently treat corruption as an empty board: the next
+		// mutation would overwrite every card that was still recoverable.
+		return nil, fmt.Errorf("board file %s is not valid JSON: %v — refusing to overwrite it; repair or move the file and retry", path, err)
 	}
-	b.cards = f.Cards
+	return f.Cards, nil
+}
+
+// Load reads (or initializes) the board at workDir. The returned handle is
+// cheap; reads and mutations reload the shared on-disk state under the
+// process-wide path lock.
+func Load(workDir string) (*Board, error) {
+	path := Path(workDir)
+	b := &Board{path: path, fileMu: lockFor(path)}
+	b.fileMu.Lock()
+	cards, err := readCards(path)
+	b.fileMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	b.cards = cards
 	return b, nil
 }
 
-// SetOnChange installs the mutation hook.
+// SetOnChange installs the mutation hook on this handle.
 func (b *Board) SetOnChange(f func()) { b.mu.Lock(); b.onChange = f; b.mu.Unlock() }
 
-// Cards returns a copy, ordered by column then id.
+// Cards returns a snapshot ordered by column then id.
 func (b *Board) Cards() []Card {
+	b.fileMu.Lock()
+	if cards, err := readCards(b.path); err == nil {
+		b.mu.Lock()
+		b.cards = cards
+		b.mu.Unlock()
+	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	out := append([]Card(nil), b.cards...)
+	b.mu.Unlock()
+	b.fileMu.Unlock()
 	sort.Slice(out, func(i, j int) bool {
 		ci, cj := indexOf(Columns, out[i].Column), indexOf(Columns, out[j].Column)
 		if ci != cj {
@@ -93,6 +135,15 @@ func indexOf(list []string, s string) int {
 	return len(list)
 }
 
+// loadForMutation loads the current file while b.fileMu is held.
+func (b *Board) loadForMutation() ([]Card, error) {
+	cards, err := readCards(b.path)
+	if err != nil {
+		return nil, err
+	}
+	return append([]Card(nil), cards...), nil
+}
+
 // Add creates a card (column defaults to todo) and persists.
 func (b *Board) Add(title, column string) (Card, error) {
 	title = strings.TrimSpace(title)
@@ -105,20 +156,50 @@ func (b *Board) Add(title, column string) (Card, error) {
 	if !validColumn(column) {
 		return Card{}, fmt.Errorf("unknown column %q — use one of: %s", column, strings.Join(Columns, ", "))
 	}
-	b.mu.Lock()
-	id := fmt.Sprintf("c-%03d", len(b.cards)+1)
-	for _, c := range b.cards { // never reuse an id
-		if c.ID == id {
+	b.fileMu.Lock()
+	fileLock, lerr := filelock.Acquire(b.path)
+	if lerr != nil {
+		b.fileMu.Unlock()
+		return Card{}, lerr
+	}
+	cards, err := b.loadForMutation()
+	if err != nil {
+		fileLock.Release()
+		b.fileMu.Unlock()
+		return Card{}, err
+	}
+	used := func(id string) bool {
+		for _, c := range cards {
+			if c.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	id := fmt.Sprintf("c-%03d", len(cards)+1)
+	for n := 0; used(id); n++ { // never reuse an id, even after deletions
+		if n == 0 {
 			id = fmt.Sprintf("c-%03d", time.Now().UnixNano()%1000)
-			break
+		} else {
+			id = fmt.Sprintf("c-%03d", (time.Now().UnixNano()+int64(n))%100000)
 		}
 	}
-	card := Card{ID: id, Title: title, Column: column, Created: time.Now(), Updated: time.Now()}
-	b.cards = append(b.cards, card)
-	err := b.saveLocked()
-	b.mu.Unlock()
+	now := time.Now()
+	card := Card{ID: id, Title: title, Column: column, Created: now, Updated: now}
+	cards = append(cards, card)
+	err = b.saveLocked(cards)
+	if err == nil {
+		b.mu.Lock()
+		b.cards = cards
+		b.mu.Unlock()
+	}
+	fileLock.Release()
+	b.fileMu.Unlock()
+	if err != nil {
+		return Card{}, err
+	}
 	b.changed()
-	return card, err
+	return card, nil
 }
 
 // Move moves a card to a column and persists.
@@ -126,18 +207,15 @@ func (b *Board) Move(id, column string) error {
 	if !validColumn(column) {
 		return fmt.Errorf("unknown column %q — use one of: %s", column, strings.Join(Columns, ", "))
 	}
-	b.mu.Lock()
-	card := b.findLocked(id)
-	if card == nil {
-		b.mu.Unlock()
-		return fmt.Errorf("unknown card %q", id)
-	}
-	card.Column = column
-	card.Updated = time.Now()
-	err := b.saveLocked()
-	b.mu.Unlock()
-	b.changed()
-	return err
+	return b.mutate(func(cards []Card) error {
+		card := find(cards, id)
+		if card == nil {
+			return fmt.Errorf("unknown card %q", id)
+		}
+		card.Column = column
+		card.Updated = time.Now()
+		return nil
+	})
 }
 
 // Note appends a note to a card and persists.
@@ -146,62 +224,80 @@ func (b *Board) Note(id, text string) error {
 	if text == "" {
 		return fmt.Errorf("note text is required")
 	}
-	b.mu.Lock()
-	card := b.findLocked(id)
-	if card == nil {
-		b.mu.Unlock()
-		return fmt.Errorf("unknown card %q", id)
-	}
-	card.Notes = append(card.Notes, text)
-	card.Updated = time.Now()
-	err := b.saveLocked()
-	b.mu.Unlock()
-	b.changed()
-	return err
+	return b.mutate(func(cards []Card) error {
+		card := find(cards, id)
+		if card == nil {
+			return fmt.Errorf("unknown card %q", id)
+		}
+		card.Notes = append(card.Notes, text)
+		card.Updated = time.Now()
+		return nil
+	})
 }
 
 // Claim assigns a card to a worker (column → in-progress) and persists.
 func (b *Board) Claim(id, agent, session string) error {
-	b.mu.Lock()
-	card := b.findLocked(id)
-	if card == nil {
-		b.mu.Unlock()
-		return fmt.Errorf("unknown card %q", id)
-	}
-	if card.Agent != "" && card.Agent != agent {
-		b.mu.Unlock()
-		return fmt.Errorf("card %s is already claimed by %s", id, card.Agent)
-	}
-	card.Agent = agent
-	card.Session = session
-	card.Column = "in-progress"
-	card.Updated = time.Now()
-	err := b.saveLocked()
-	b.mu.Unlock()
-	b.changed()
-	return err
+	return b.mutate(func(cards []Card) error {
+		card := find(cards, id)
+		if card == nil {
+			return fmt.Errorf("unknown card %q", id)
+		}
+		if card.Agent != "" && card.Agent != agent {
+			return fmt.Errorf("card %s is already claimed by %s", id, card.Agent)
+		}
+		card.Agent = agent
+		card.Session = session
+		card.Column = "in-progress"
+		card.Updated = time.Now()
+		return nil
+	})
 }
 
 // Release clears a card's claim (worker finished or failed).
 func (b *Board) Release(id string) error {
-	b.mu.Lock()
-	card := b.findLocked(id)
-	if card == nil {
-		b.mu.Unlock()
-		return fmt.Errorf("unknown card %q", id)
-	}
-	card.Agent = ""
-	card.Updated = time.Now()
-	err := b.saveLocked()
-	b.mu.Unlock()
-	b.changed()
-	return err
+	return b.mutate(func(cards []Card) error {
+		card := find(cards, id)
+		if card == nil {
+			return fmt.Errorf("unknown card %q", id)
+		}
+		card.Agent = ""
+		card.Updated = time.Now()
+		return nil
+	})
 }
 
-func (b *Board) findLocked(id string) *Card {
-	for i := range b.cards {
-		if b.cards[i].ID == id {
-			return &b.cards[i]
+// mutate runs one reload→change→save transaction under the path lock.
+func (b *Board) mutate(fn func([]Card) error) error {
+	b.fileMu.Lock()
+	fileLock, lerr := filelock.Acquire(b.path)
+	if lerr != nil {
+		b.fileMu.Unlock()
+		return lerr
+	}
+	cards, err := b.loadForMutation()
+	if err == nil {
+		if err = fn(cards); err == nil {
+			err = b.saveLocked(cards)
+		}
+	}
+	if err == nil {
+		b.mu.Lock()
+		b.cards = cards
+		b.mu.Unlock()
+	}
+	fileLock.Release()
+	b.fileMu.Unlock()
+	if err != nil {
+		return err
+	}
+	b.changed()
+	return nil
+}
+
+func find(cards []Card, id string) *Card {
+	for i := range cards {
+		if cards[i].ID == id {
+			return &cards[i]
 		}
 	}
 	return nil
@@ -209,25 +305,45 @@ func (b *Board) findLocked(id string) *Card {
 
 func validColumn(c string) bool { return indexOf(Columns, c) < len(Columns) }
 
-// saveLocked writes atomically (temp + rename). Caller holds b.mu.
-// Concurrent renames onto the same target transiently fail on Windows
-// ("Access is denied" while another renamer holds the target) — retry
-// briefly; the mutex makes retries safe because memory state is unchanged.
-func (b *Board) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(b.path), 0o755); err != nil {
+// saveLocked writes atomically with a unique temp file. Caller holds
+// b.fileMu. Windows can transiently reject a rename while another process
+// reads the destination, so retry briefly.
+func (b *Board) saveLocked(cards []Card) error {
+	dir := filepath.Dir(b.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(boardFile{Cards: b.cards}, "", "  ")
+	data, err := json.MarshalIndent(boardFile{Cards: cards}, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := b.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".board-*.tmp")
+	if err != nil {
 		return err
 	}
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, 0o644)
 	for attempt := 0; ; attempt++ {
 		err = os.Rename(tmp, b.path)
 		if err == nil {
+			cleanup = false
 			return nil
 		}
 		if attempt >= 20 { // ~1s of backoff, then report honestly

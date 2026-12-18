@@ -49,6 +49,12 @@ fail closed to approval-required.
      commands that can POST are not read-only in any enforceable sense.
   Disable with `safety.default_allow_readonly: false` (env
   `OMNI_DEFAULT_ALLOW_READONLY=0`).
+- **Hardening (v1.1.x)**: auto-approval rejects shell expansion/control syntax
+  (`$()`, parentheses, `{}`, `%`, `$(...)`/`<(...)`, redirects/chains) for both
+  the built-in and user allow-lists. Git is parsed per subcommand: listing
+  forms of `branch`/`remote`/`tag` are read-only; mutating flags and
+  `--output`/`--ext-diff` are never pre-approved. `rg --pre` is rejected.
+  Dangling symlinks fail closed during workspace confinement.
 - The gate order is
   **deny-list → allow-list → built-in read-only → session grants → approver →
   headless default-deny**: deny is absolute and can never be overridden. Allow
@@ -99,6 +105,24 @@ stays provider-valid: an assistant tool_call must be answered), with
   error → "NOT executed" guidance) — an approval can never wedge a dead turn.
 - `omni ipc-client -script "approve=allow_once"` drives it from any second
   client. Live-verified both directions.
+
+## 5b. Auto-approved web fetch (SSRF boundary)
+
+`web_fetch` is the one auto-approved network surface, so it is restricted to
+public internet destinations. Its hardened HTTP client:
+
+- resolves the hostname before connecting and refuses the request if any
+  resolved address is loopback, RFC1918/ULA private, CGNAT, link-local
+  (including `169.254.169.254` metadata), multicast, unspecified,
+  documentation/reserved, 6to4/Teredo, or NAT64;
+- dials only the already-validated literal public IP (no second DNS lookup,
+  defeating DNS rebinding) and ignores environment HTTP proxies;
+- applies the same dial-time check to every redirect hop, refuses redirects to
+  non-http(s) schemes or HTTPS→HTTP downgrades, and caps redirects at 10;
+- remains GET-only, text/JSON/XML/HTML-only and capped at 512 KiB.
+
+Internal/local resources are intentionally not reachable through `web_fetch`;
+use a dedicated local tool or an explicitly approved `run_command` instead.
 
 ## 6. Surfaces
 

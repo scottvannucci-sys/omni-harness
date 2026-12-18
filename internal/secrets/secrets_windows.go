@@ -16,6 +16,7 @@ import (
 var (
 	modadvapi32  = syscall.NewLazyDLL("advapi32.dll")
 	procCredRead = modadvapi32.NewProc("CredReadW")
+	procCredFree = modadvapi32.NewProc("CredFree")
 )
 
 type credBlob struct {
@@ -52,8 +53,9 @@ func Read(name string) (string, error) {
 	if r1 == 0 {
 		return "", fmt.Errorf("credential %q not found in the Windows Credential Manager — create it with: cmdkey /generic:%s /user:anything /pass:YOUR-KEY (%v)", name, name, callErr)
 	}
-	// CredRead allocates the Credential struct; free it when done
-	defer procLocalFree.Call(uintptr(credPtr))
+	// CredRead allocates the Credential struct with the credential heap;
+	// Windows requires CredFree (LocalFree is the wrong deallocator here).
+	defer procCredFree.Call(uintptr(credPtr))
 
 	c := (*credBlob)(credPtr)
 	if c.CredentialBlobSize == 0 {
@@ -75,5 +77,3 @@ func Read(name string) (string, error) {
 	}
 	return strings.TrimSpace(string(blob)), nil
 }
-
-var procLocalFree = syscall.NewLazyDLL("kernel32.dll").NewProc("LocalFree")

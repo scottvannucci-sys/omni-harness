@@ -110,6 +110,21 @@ type EffortProvider interface {
 	StreamWithEffort(ctx context.Context, msgs []Message, tools []ToolDef, effort string) (<-chan Event, error)
 }
 
+// RawCompletion is one non-streaming, tool-less internal completion plus the
+// provider-reported usage so the caller can account for its spend.
+type RawCompletion struct {
+	Text         string
+	InputTokens  int
+	OutputTokens int
+}
+
+// RawCompleter is optionally implemented by adapters that can perform an
+// internal text-only completion (compaction summaries). Both built-in
+// adapters implement it; optional so fake/custom Providers stay small.
+type RawCompleter interface {
+	CompleteRawWithUsage(ctx context.Context, system, user string) (RawCompletion, error)
+}
+
 // MapFromCanonical converts canonical messages to adapter wire messages and
 // strips Meta (store-shaped fields never reach the wire). Wire types are
 // adapter-local; this helper is the shared pre-send gate.

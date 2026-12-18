@@ -97,6 +97,28 @@ func TestSessionResumeTornLastLine(t *testing.T) {
 // delete the test TempDir.
 func closeHandlerSessions(t *testing.T, h *serveHandler) {
 	t.Helper()
+	// Teammate/worker goroutines log and emit their completion after the turn
+	// flips activeRunning/workers. Wait briefly for that tail before closing
+	// files and letting t.TempDir remove the workspace; otherwise Windows
+	// RemoveAll races the final event-log append and reports a flaky cleanup.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		h.mu.Lock()
+		busy := h.workers > 0
+		for _, ws := range h.ws {
+			for _, st := range ws.open {
+				if st.activeRunning {
+					busy = true
+				}
+			}
+		}
+		h.mu.Unlock()
+		if !busy || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(40 * time.Millisecond)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, ws := range h.ws {

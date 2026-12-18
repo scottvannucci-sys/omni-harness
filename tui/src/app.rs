@@ -253,7 +253,7 @@ impl App {
         if self.approval.is_none() {
             return;
         }
-        match self.client.approval_respond(decision) {
+        match self.client.approval_respond(decision, &self.session_id) {
             Ok(true) => self.push("▸", &format!("approval: {decision}"), true),
             Ok(false) => {
                 self.push("▸", "no approval was pending", true);

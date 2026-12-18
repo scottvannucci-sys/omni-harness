@@ -5,12 +5,15 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"omni-harness/internal/provider"
@@ -18,6 +21,7 @@ import (
 
 // Session is one conversation: an open JSONL file plus its in-memory history.
 type Session struct {
+	mu       sync.Mutex
 	ID       string
 	Messages []provider.Message
 	TotalIn  int
@@ -25,6 +29,9 @@ type Session struct {
 
 	path string
 	file *os.File
+	// closed distinguishes a closed on-disk session from an in-memory one
+	// (file==nil is legitimate only for NewMemory sessions).
+	closed bool
 }
 
 type header struct {
@@ -71,45 +78,72 @@ func Create(dir string) (*Session, error) {
 
 // Load reopens an existing session file and replays its messages.
 func Load(path string) (*Session, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	s := &Session{ID: strings.TrimSuffix(filepath.Base(path), ".jsonl"), path: path}
+	validLen := 0
+	rest := data
+	for len(rest) > 0 {
+		idx := bytes.IndexByte(rest, '\n')
+		line, hadNL := rest, false
+		if idx >= 0 {
+			line, hadNL = rest[:idx], true
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var h header
+			if !(json.Unmarshal(trimmed, &h) == nil && h.Type == "header") {
+				var env envelope
+				if err := json.Unmarshal(trimmed, &env); err != nil {
+					// A crash can leave only the final line partial. Drop it
+					// before appending: leaving torn bytes in place would make
+					// the next append part of the same invalid line and every
+					// later reload would silently lose those recovered writes.
+					// Corruption followed by more lines is not a torn tail.
+					if hadNL && len(rest[idx+1:]) > 0 {
+						return nil, fmt.Errorf("corrupt session %s: invalid JSON record before end of file: %v", filepath.Base(path), err)
+					}
+					break
+				}
+				if env.Type == "msg" {
+					s.record(&env.Message)
+				}
+			}
+		}
+		if !hadNL {
+			validLen += len(line)
+			break
+		}
+		validLen += len(line) + 1
+		rest = rest[idx+1:]
+	}
+	if validLen < len(data) {
+		if err := os.Truncate(path, int64(validLen)); err != nil {
+			return nil, fmt.Errorf("could not repair torn session tail: %v", err)
+		}
+	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{ID: strings.TrimSuffix(filepath.Base(path), ".jsonl"), path: path, file: f}
-
-	rf, err := os.Open(path)
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	defer rf.Close()
-	sc := bufio.NewScanner(rf)
-	sc.Buffer(make([]byte, 0, 64<<10), 32<<20)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var h header
-		if json.Unmarshal(line, &h) == nil && h.Type == "header" {
-			continue
-		}
-		var env envelope
-		if err := json.Unmarshal(line, &env); err != nil {
-			// a torn line can only be the file tail (kill mid-write with
-			// O_APPEND): keep the intact prefix instead of refusing the
-			// whole transcript — crash recovery beats strictness here
-			break
-		}
-		if env.Type == "msg" {
-			s.record(&env.Message)
+	s.file = f
+	// A valid final record that lacks its newline (rare partial metadata
+	// case) must still be separated from the next append.
+	if validLen == len(data) && validLen > 0 && data[validLen-1] != '\n' {
+		if _, werr := f.Write([]byte{'\n'}); werr != nil {
+			f.Close()
+			return nil, fmt.Errorf("could not normalize session tail: %v", werr)
 		}
 	}
-	return s, sc.Err()
+	return s, nil
 }
 
 // Append stores a message: memory, then disk (disk failure is fatal to the turn).
 func (s *Session) Append(m provider.Message) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.writeLine(envelope{Type: "msg", Message: m}); err != nil {
 		return err
 	}
@@ -127,22 +161,59 @@ func (s *Session) record(m *provider.Message) {
 
 func (s *Session) writeLine(v any) error {
 	if s.file == nil {
+		if s.closed {
+			return fmt.Errorf("session %s is closed", s.ID)
+		}
 		return nil // memory session: nothing to persist
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	s.file.Write(append(data, '\n'))
+	data = append(data, '\n')
+	n, err := s.file.Write(data)
+	if err != nil {
+		return err
+	}
+	if n != len(data) {
+		return io.ErrShortWrite
+	}
 	return s.file.Sync()
 }
 
 // Close flushes and closes the file (no-op for memory sessions).
 func (s *Session) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.file == nil {
 		return nil
 	}
-	return s.file.Close()
+	err := s.file.Close()
+	s.file = nil
+	s.closed = true
+	return err
+}
+
+// SnapshotMessages returns a copy of the transcript that callers can range
+// over without racing concurrent appends (e.g. completion announcements).
+func (s *Session) SnapshotMessages() []provider.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]provider.Message(nil), s.Messages...)
+}
+
+// MessageCount returns the number of committed messages.
+func (s *Session) MessageCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.Messages)
+}
+
+// Totals returns the cumulative reported token totals.
+func (s *Session) Totals() (in, out int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.TotalIn, s.TotalOut
 }
 
 // Info describes a saved session for listing purposes.

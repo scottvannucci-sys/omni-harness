@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"omni-harness/internal/engine"
 	"omni-harness/internal/ipc"
 	"omni-harness/internal/provider"
 )
@@ -26,6 +27,7 @@ func fileConfigFromCfg(c cfg) fileConfig {
 	fc.Provider.Backend = c.Backend
 	fc.Provider.BaseURL = c.BaseURL
 	fc.Provider.APIKey = c.APIKey
+	fc.Provider.APIKeyRef = c.APIKeyRef
 	fc.Provider.Model = c.Model
 	fc.Engine.MaxSteps = c.maxSteps
 	fc.Engine.MaxToolOutputBytes = c.maxOutput
@@ -37,12 +39,13 @@ func fileConfigFromCfg(c cfg) fileConfig {
 	fc.UI.ShowReasoning = c.showReasoning
 	// the agents section MUST round-trip too — omitting it silently reset
 	// worker caps/spend caps on every settings write (found by tests)
-	fc.Agents.MaxWorkers = c.maxWorkers
+	intPtr := func(v int) *int { return &v }
+	fc.Agents.MaxWorkers = intPtr(c.maxWorkers)
 	fc.Agents.AutoPickup = c.autoPickup
-	fc.Agents.WorkerMaxTurnTokens = c.workerMaxTurnTokens
-	fc.Agents.WorkerMaxSteps = c.workerMaxSteps
-	fc.Agents.DailyTokenCap = c.dailyTokenCap
-	fc.Agents.ClaimTimeoutMinutes = c.claimTimeoutMinutes
+	fc.Agents.WorkerMaxTurnTokens = intPtr(c.workerMaxTurnTokens)
+	fc.Agents.WorkerMaxSteps = intPtr(c.workerMaxSteps)
+	fc.Agents.DailyTokenCap = intPtr(c.dailyTokenCap)
+	fc.Agents.ClaimTimeoutMinutes = intPtr(c.claimTimeoutMinutes)
 	fc.Agents.PricePerMTok = c.pricePerMTok
 	fc.Safety.CommandDenyPatterns = c.denyPatterns
 	fc.Safety.CommandAllowPatterns = c.allowPatterns
@@ -152,7 +155,7 @@ func (h *serveHandler) SettingsGet() (ipc.SettingsSnapshot, *ipc.RPCError) {
 	snap := ipc.SettingsSnapshot{
 		Backend:       c.Backend,
 		BaseURL:       c.BaseURL,
-		APIKeySet:     c.APIKey != "",
+		APIKeySet:     c.APIKey != "" || c.APIKeyRef != "",
 		Model:         c.Model,
 		Models:        listModels(c),
 		Projects:      []ipc.UIProject{},
@@ -175,7 +178,7 @@ func (h *serveHandler) SettingsGet() (ipc.SettingsSnapshot, *ipc.RPCError) {
 				count++
 			}
 		}
-		snap.MCP = append(snap.MCP, ipc.UIMCPServerDetail{Name: name, Command: sc.Command, Tools: count, Sampling: sc.Sampling})
+		snap.MCP = append(snap.MCP, ipc.UIMCPServerDetail{Name: name, Command: sc.Command, URL: sc.URL, Tools: count, Sampling: sc.Sampling})
 	}
 	return snap, nil
 }
@@ -389,7 +392,7 @@ func (h *serveHandler) modelProfilesSnapshot() []ipc.UIModelProfile {
 		active := m.BaseURL == h.cfg.BaseURL && m.Model == h.cfg.Model
 		out = append(out, ipc.UIModelProfile{
 			Name: name, Backend: m.Backend, BaseURL: m.BaseURL, Model: m.Model,
-			APIKeySet: m.APIKey != "", Active: active,
+			APIKeySet: m.APIKey != "" || m.APIKeyRef != "", Active: active,
 		})
 	}
 	return out
@@ -458,30 +461,40 @@ func (h *serveHandler) UseModelProfile(name string) (ipc.SettingsSetResult, *ipc
 	if !ok {
 		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "unknown model profile " + name}
 	}
-	probe := listModels(cfg{Backend: m.Backend, OpenAIConfig: provider.OpenAIConfig{BaseURL: m.BaseURL, APIKey: m.APIKey, Model: m.Model}})
+	probe := listModels(cfg{
+		Backend:      m.Backend,
+		OpenAIConfig: provider.OpenAIConfig{BaseURL: m.BaseURL, APIKey: m.APIKey, Model: m.Model},
+		APIKeyRef:    m.APIKeyRef,
+	})
 	if probe == nil {
 		return ipc.SettingsSetResult{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: "endpoint " + m.BaseURL + " is unreachable (no models listed) — nothing was switched"}
 	}
-	return h.applyProvider(m.Backend, m.BaseURL, m.Model, m.APIKey)
+	return h.applyProvider(m.Backend, m.BaseURL, m.Model, m.APIKey, m.APIKeyRef)
 }
 
 // applyProvider swaps the live provider on every workspace engine and
 // persists the provider section (shared by SetModels and UseModelProfile).
-func (h *serveHandler) applyProvider(backend, baseURL, model, apiKey string) (ipc.SettingsSetResult, *ipc.RPCError) {
+func (h *serveHandler) applyProvider(backend, baseURL, model, apiKey, apiKeyRef string) (ipc.SettingsSetResult, *ipc.RPCError) {
 	h.mu.Lock()
 	h.cfg.Backend = backend
 	h.cfg.BaseURL = baseURL
 	h.cfg.Model = model
 	h.cfg.APIKey = apiKey
+	h.cfg.APIKeyRef = apiKeyRef
 	nc := h.cfg
 	saveErr := saveConfigFileTo(mustConfigPath(), h.cfg)
 	h.mu.Unlock()
 	if saveErr != nil {
 		return ipc.SettingsSetResult{}, rpcInternal(fmt.Errorf("switched for this session, but persisting failed: %v", saveErr))
 	}
+	ec := effectiveCredential(nc, true)
+	ec.APIKeyRef = "" // already resolved; never hand the raw reference to an adapter
 	h.mu.Lock()
 	for _, ws := range h.ws {
-		ws.engine.Provider = newProvider(nc)
+		ws.engine.Provider = newProviderFromConfig(ec)
+		// Summaries follow the newly active adapter (OpenAI-dialect or native
+		// Ollama) instead of staying pinned to the startup provider.
+		ws.engine.SetSummarizer(engine.NewProviderSummarizer(ws.engine.Provider))
 		if ws.engine.ContextWindow() == 0 {
 			ws.engine.SetContextWindow(discoverContextWindow(nc), nc.reserveOutput)
 		}
@@ -504,8 +517,9 @@ func (h *serveHandler) SetModels(baseURL, model string) (ipc.SettingsSetResult, 
 	}
 	h.mu.Lock()
 	apiKey := h.cfg.APIKey
+	apiKeyRef := h.cfg.APIKeyRef
 	h.mu.Unlock()
-	return h.applyProvider("openai", baseURL, model, apiKey)
+	return h.applyProvider("openai", baseURL, model, apiKey, apiKeyRef)
 }
 
 func mustConfigPath() string {
@@ -518,6 +532,7 @@ func mustConfigPath() string {
 
 // listModels discovers model ids from the endpoint (best-effort, 3s).
 func listModels(c cfg) []string {
+	c = effectiveCredential(c, false)
 	client := &http.Client{Timeout: 3 * time.Second}
 	if c.Backend == "ollama" {
 		b, err := getJSON(client, strings.TrimRight(c.BaseURL, "/")+"/api/tags", "")

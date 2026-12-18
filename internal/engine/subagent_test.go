@@ -63,6 +63,11 @@ func TestRunSubtaskChildHasNoTaskTool(t *testing.T) {
 	if _, ok := reg.Get("task"); ok {
 		t.Fatal("child registry must NOT contain the task tool (no recursion)")
 	}
+	for _, name := range []string{"spawn_agent", "send_agent"} {
+		if _, ok := reg.Get(name); ok {
+			t.Fatalf("child registry must NOT contain delegation tool %q", name)
+		}
+	}
 	if _, ok := reg.Get("read_file"); !ok {
 		t.Fatal("child registry must keep the normal tools")
 	}
@@ -151,7 +156,8 @@ func (e *Engine) childRegistryForTest() *tools.Registry {
 	reg := tools.NewRegistry(tools.NewEnv(e.Tools.Env().WorkDir, e.Cfg.MaxToolOutputBytes))
 	reg.Env().SetDenyList(e.Tools.Env().DenyList())
 	for _, d := range e.Tools.Definitions() {
-		if d.Name == "task" {
+		switch d.Name {
+		case "task", "spawn_agent", "send_agent", "load_skill":
 			continue
 		}
 		if t, ok := e.Tools.Get(d.Name); ok {

@@ -122,6 +122,45 @@ func toOllamaTools(tools []ToolDef) []wireToolDef {
 	return out
 }
 
+// CompleteRaw performs a non-streaming, tool-less summary completion using
+// Ollama's native /api/chat, so compaction works identically with the Ollama
+// backend instead of accidentally calling an OpenAI-dialect endpoint.
+func (o *Ollama) CompleteRaw(ctx stdctx.Context, system, user string) (string, error) {
+	res, err := o.CompleteRawWithUsage(ctx, system, user)
+	return res.Text, err
+}
+
+// CompleteRawWithUsage is CompleteRaw plus Ollama's prompt/eval token counts.
+func (o *Ollama) CompleteRawWithUsage(ctx stdctx.Context, system, user string) (RawCompletion, error) {
+	var zero RawCompletion
+	payload, err := json.Marshal(ollamaChatRequest{
+		Model:    o.cfg.Model,
+		Messages: []wireMsg{{Role: "system", Content: &system}, {Role: "user", Content: &user}},
+		Stream:   false,
+	})
+	if err != nil {
+		return zero, guidanceErr("internal: could not encode Ollama summary request: %v", err)
+	}
+	resp, err := o.postWithRetry(ctx, payload)
+	if err != nil {
+		return zero, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return zero, guidanceErr("reading the Ollama summarizer response failed: %v", err)
+	}
+	var l ollamaChatLine
+	if err := json.Unmarshal(body, &l); err != nil {
+		return zero, guidanceErr("could not parse the Ollama summarizer response: %v", err)
+	}
+	text := strings.TrimSpace(l.Message.Content)
+	if text == "" {
+		return zero, guidanceErr("Ollama summarizer produced no content (done_reason %s)", l.DoneReason)
+	}
+	return RawCompletion{Text: text, InputTokens: l.PromptEvalCount, OutputTokens: l.EvalCount}, nil
+}
+
 func (o *Ollama) endpoint() string {
 	return strings.TrimRight(o.cfg.BaseURL, "/") + "/api/chat"
 }

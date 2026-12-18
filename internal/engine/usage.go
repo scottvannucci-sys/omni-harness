@@ -51,19 +51,25 @@ func (u *usageState) observe(ctxTokens, window, outTokens int, durationMS int64)
 }
 
 // LastUsage returns the most recent step's telemetry (zero value before any).
-func (e *Engine) LastUsage() UsageInfo { return e.usage.last }
+func (e *Engine) LastUsage() UsageInfo {
+	e.usageMu.Lock()
+	defer e.usageMu.Unlock()
+	return e.usage.last
+}
 
 // observeStep is called from Run when a model step completes with usage.
 func (e *Engine) observeStep(l Listener, system string, toolDefs []provider.ToolDef, msgs []provider.Message, meta *provider.Meta, stepStart time.Time) {
 	if meta == nil {
 		return
 	}
+	e.usageMu.Lock()
 	info := e.usage.observe(
 		e.contextEstimate(system, toolDefs, msgs),
 		e.windowTokens,
 		meta.OutputTokens,
 		time.Since(stepStart).Milliseconds(),
 	)
+	e.usageMu.Unlock()
 	if l != nil {
 		l.Usage(info)
 	}

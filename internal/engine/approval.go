@@ -55,8 +55,35 @@ func (autoApprover) RequestApproval(stdctx.Context, ApprovalRequest) (Decision, 
 func (e *Engine) SetApprover(a Approver) { e.approver = a }
 func (e *Engine) SetAutoApprove()        { e.approver = autoApprover{} }
 
-// ClearGrants drops allow-for-session grants (new/resumed session).
-func (e *Engine) ClearGrants() { e.grants = map[string]bool{} }
+// ClearGrants drops all allow-for-session grants (new/resumed CLI session).
+func (e *Engine) ClearGrants() {
+	e.stateMu.Lock()
+	e.grants = map[string]bool{}
+	e.stateMu.Unlock()
+}
+
+// grantKey scopes an allow_session decision to the session that asked for
+// it. A workspace Engine is shared by interactive tabs, workers, teammates,
+// and detached sub-agents; a bare tool name would silently grant all of them
+// approval-free commands until restart.
+func grantKey(sessionID, toolName string) string {
+	return sessionID + "\x00" + toolName
+}
+
+func (e *Engine) hasGrant(sessionID, toolName string) bool {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	return e.grants[grantKey(sessionID, toolName)]
+}
+
+func (e *Engine) addGrant(sessionID, toolName string) {
+	e.stateMu.Lock()
+	if e.grants == nil {
+		e.grants = map[string]bool{}
+	}
+	e.grants[grantKey(sessionID, toolName)] = true
+	e.stateMu.Unlock()
+}
 
 // headlessDenial is the default refusal when no approver exists.
 const headlessDenial = "Error: this action requires user approval, but no approver is available in headless mode — " +
@@ -99,7 +126,7 @@ func (e *Engine) policyGate(ctx stdctx.Context, l Listener, sess *session.Sessio
 	}
 
 	// 3. session grants
-	if e.grants[call.Name] {
+	if e.hasGrant(sess.ID, call.Name) {
 		return "", false
 	}
 
@@ -127,10 +154,7 @@ func (e *Engine) policyGate(ctx stdctx.Context, l Listener, sess *session.Sessio
 	case err != nil:
 		return "Error: the turn was interrupted while awaiting approval — the action was NOT executed.", true
 	case dec == AllowSession:
-		if e.grants == nil {
-			e.grants = map[string]bool{}
-		}
-		e.grants[call.Name] = true
+		e.addGrant(sess.ID, call.Name)
 		return "", false
 	case dec == AllowOnce:
 		return "", false

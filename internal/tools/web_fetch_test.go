@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---- web_fetch ----
@@ -18,7 +19,7 @@ func TestWebFetchText(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	out, err := NewWebFetch().Exec(stdctx.Background(), json.RawMessage(`{"url":"`+srv.URL+`/page"}`))
+	out, err := (WebFetch{client: srv.Client()}).Exec(stdctx.Background(), json.RawMessage(`{"url":"`+srv.URL+`/page"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,11 +39,13 @@ func TestWebFetchRefusals(t *testing.T) {
 		w.Write([]byte{0, 1, 2, 3})
 	}))
 	defer srv.Close()
-	if _, err := NewWebFetch().Exec(stdctx.Background(), json.RawMessage(`{"url":"`+srv.URL+`"}`)); err == nil || !strings.Contains(err.Error(), "binary") {
+	if _, err := (WebFetch{client: srv.Client()}).Exec(stdctx.Background(), json.RawMessage(`{"url":"`+srv.URL+`"}`)); err == nil || !strings.Contains(err.Error(), "binary") {
 		t.Fatalf("binary guard failed: %v", err)
 	}
-	// unreachable host → guidance
-	_, err := NewWebFetch().Exec(stdctx.Background(), json.RawMessage(`{"url":"http://127.0.0.1:1/nope"}`))
+	// unreachable host → guidance (injected permissive client so this tests
+	// transport errors separately from the production SSRF refusal below)
+	permissive := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	_, err := (WebFetch{client: permissive}).Exec(stdctx.Background(), json.RawMessage(`{"url":"http://127.0.0.1:1/nope"}`))
 	if err == nil || !strings.Contains(err.Error(), "could not reach") {
 		t.Fatalf("network error must be guidance, got: %v", err)
 	}
@@ -54,7 +57,7 @@ func TestWebFetchCapAndErrorStatus(t *testing.T) {
 		w.Write([]byte(strings.Repeat("x", webFetchMaxBytes+100)))
 	}))
 	defer srv.Close()
-	out, err := NewWebFetch().Exec(stdctx.Background(), json.RawMessage(`{"url":"`+srv.URL+`"}`))
+	out, err := (WebFetch{client: srv.Client()}).Exec(stdctx.Background(), json.RawMessage(`{"url":"`+srv.URL+`"}`))
 	if err != nil || !strings.Contains(out, "truncated") {
 		t.Fatalf("cap marker missing: %v %q", err, out[:100])
 	}
@@ -63,7 +66,7 @@ func TestWebFetchCapAndErrorStatus(t *testing.T) {
 		http.Error(w, "gone", http.StatusNotFound)
 	}))
 	defer srv2.Close()
-	out, err = NewWebFetch().Exec(stdctx.Background(), json.RawMessage(`{"url":"`+srv2.URL+`"}`))
+	out, err = (WebFetch{client: srv2.Client()}).Exec(stdctx.Background(), json.RawMessage(`{"url":"`+srv2.URL+`"}`))
 	if err != nil || !strings.Contains(out, "[HTTP 404") {
 		t.Fatalf("error status must be surfaced in-band: %v %q", err, out)
 	}
@@ -90,6 +93,19 @@ func TestBuiltinReadOnlyMatching(t *testing.T) {
 		"cat a.txt | Set-Content b.txt", // pipe chains into a mutation
 		"type a.txt; del a.txt",         // chaining
 		"dir && del b.txt",
+		`dir $(Remove-Item -Recurse -Force .\important)`,    // PowerShell subexpression
+		`cat (Remove-Item -Recurse -Force .\important)`,     // PowerShell expression argument
+		`dir % { Remove-Item -Recurse -Force .\important }`, // ForEach-Object script block
+		`cat <(Remove-Item -Recurse -Force ./important)`,    // POSIX process substitution
+		"git branch -D main",                                // deletes a branch
+		"git branch new-feature",                            // creates a branch
+		"git tag release-v9",                                // creates a tag
+		"git remote remove origin",                          // mutates repository config
+		"git remote set-url origin x",                       // mutates repository config
+		"git diff --output=outside.txt",
+		"git diff --ext-diff", // launches external diff helper
+		"rg --pre evil.exe pattern .",
+		"rg --pre=evil.exe pattern .",
 		"curl http://example.com", // network is web_fetch's job, not auto-approved
 		"Invoke-WebRequest http://x",
 		"git push origin main", // git writes are not read-only
@@ -101,6 +117,29 @@ func TestBuiltinReadOnlyMatching(t *testing.T) {
 	for _, c := range denied {
 		if MatchBuiltinReadOnly(c) {
 			t.Errorf("must NOT be pre-approved: %q", c)
+		}
+	}
+}
+
+func TestBuiltinReadOnlyGitListsStayAllowed(t *testing.T) {
+	for _, c := range []string{"git branch", "git branch -a", "git branch --show-current", "git branch --list feature/*", "git remote -v", "git remote get-url origin", "git tag", "git tag --list 'v1.*'", "git status --short", "git diff --stat", "git log --oneline"} {
+		if !MatchBuiltinReadOnly(c) {
+			t.Errorf("safe read-only git form must stay pre-approved: %q", c)
+		}
+	}
+}
+
+func TestUserAllowListNeverAutoApprovesShellChaining(t *testing.T) {
+	a, err := NewAllowList([]string{`go (test|build|vet)`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.Match("go test ./...") {
+		t.Fatal("plain allow-listed command should match")
+	}
+	for _, c := range []string{"go test ./...; Remove-Item -Recurse -Force .", "go test $(Remove-Item x)", "go test | Set-Content x"} {
+		if a.Match(c) {
+			t.Errorf("allow-list must not pre-approve chained/expanded command: %q", c)
 		}
 	}
 }

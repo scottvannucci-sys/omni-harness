@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -111,7 +112,12 @@ func doctorCmd(args []string) error {
 	} else {
 		fmt.Println("· readonly commands          disabled — every command asks for approval")
 	}
-	if c.sandbox {
+	if runtime.GOOS != "windows" {
+		// sandbox_other.go is a deliberate no-op stub (no POSIX process-group/
+		// rlimit sandbox yet). Do not print a green "on" check on Linux/macOS:
+		// the memory cap and process-tree kill apply on Windows only.
+		fmt.Printf("· process sandbox            unavailable on %s (Windows Job Objects only) — policy gates still apply; safety.max_process_memory_mb is ignored\n", runtime.GOOS)
+	} else if c.sandbox {
 		mem := fmt.Sprintf("%d MB per process", c.sandboxMemMB)
 		if c.sandboxMemMB <= 0 {
 			mem = "no memory cap"
@@ -135,6 +141,23 @@ func doctorCmd(args []string) error {
 		fmt.Println("· mcp servers                none configured (optional — see docs/specs/mcp.md)")
 	} else {
 		for name, sc := range c.mcpServers {
+			if sc.URL != "" {
+				start := time.Now()
+				client, err := mcp.StartHTTP(name, sc.URL, sc.Headers)
+				if err != nil {
+					check("mcp:"+name, "HTTP handshake failed", false, err.Error())
+					continue
+				}
+				toolList, terr := client.ListTools()
+				dur := time.Since(start).Round(time.Millisecond)
+				client.Close()
+				if terr != nil {
+					check("mcp:"+name, "HTTP connected, tools/list failed", false, terr.Error())
+					continue
+				}
+				check("mcp:"+name, fmt.Sprintf("HTTP handshake OK — %d tool(s), %s", len(toolList), dur), true, "")
+				continue
+			}
 			if _, lookErr := exec.LookPath(sc.Command); lookErr != nil {
 				check("mcp:"+name, sc.Command, false, "executable not found on PATH")
 				continue

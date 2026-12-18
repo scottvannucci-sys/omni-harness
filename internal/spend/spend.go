@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"omni-harness/internal/filelock"
 )
 
 // Tracker persists today's token total.
@@ -58,18 +60,31 @@ func (t *Tracker) Add(n int) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	f := t.loadLocked()
-	f.Tokens += n
 	if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
 		return
 	}
+	// Per-Tracker mutexes do not coordinate separate omni processes (serve,
+	// CLI, workers launched elsewhere); the filesystem lock serializes the
+	// read-modify-write across processes as well as goroutines.
+	lock, lerr := filelock.Acquire(t.path)
+	if lerr != nil {
+		return
+	}
+	defer lock.Release()
+	f := t.loadLocked()
+	f.Tokens += n
 	b, err := json.Marshal(f)
 	if err != nil {
 		return
 	}
 	tmp := t.path + ".tmp"
 	if os.WriteFile(tmp, b, 0o644) == nil {
-		_ = os.Rename(tmp, t.path)
+		for attempt := 0; attempt < 20; attempt++ {
+			if os.Rename(tmp, t.path) == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
 	}
 }
 

@@ -6,6 +6,7 @@ package mcp
 
 import (
 	"bufio"
+	stdctx "context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,10 +51,11 @@ type Client struct {
 
 	// HTTP transport (v1.1): httpMode routes every call through
 	// callHTTP instead of the stdio pipe
-	httpMode bool
-	httpURL  string
-	hc       *http.Client
-	headers  map[string]string
+	httpMode      bool
+	httpURL       string
+	hc            *http.Client
+	headers       map[string]string
+	httpSessionID string // Mcp-Session-Id from a stateful streamable-HTTP server
 
 	wmu     sync.Mutex // serializes ALL writes to c.in (requests + responses)
 	mu      sync.Mutex // guards nextID + pending
@@ -268,8 +270,16 @@ func (c *Client) failAll(reason string) {
 }
 
 func (c *Client) call(method string, params any) (json.RawMessage, error) {
+	// Background helpers (stdio handshake/list) still get a bounded wait, so
+	// a wedged MCP server cannot hang serve startup forever.
+	ctx, cancel := stdctx.WithTimeout(stdctx.Background(), mcpHTTPDefaultTimeout)
+	defer cancel()
+	return c.callContext(ctx, method, params)
+}
+
+func (c *Client) callContext(ctx stdctx.Context, method string, params any) (json.RawMessage, error) {
 	if c.httpMode {
-		return c.callHTTP(method, params)
+		return c.callHTTP(ctx, method, params)
 	}
 	c.mu.Lock()
 	if c.dead {
@@ -284,11 +294,18 @@ func (c *Client) call(method string, params any) (json.RawMessage, error) {
 
 	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	c.writeLine(req)
-	reply := <-ch
-	if reply.Err != nil {
-		return nil, reply.Err
+	select {
+	case reply := <-ch:
+		if reply.Err != nil {
+			return nil, reply.Err
+		}
+		return reply.Result, nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		delete(c.pending, id) // late reply is ignored by readLoop
+		c.mu.Unlock()
+		return nil, fmt.Errorf("mcp %s %s canceled: %w", c.name, method, ctx.Err())
 	}
-	return reply.Result, nil
 }
 
 func (c *Client) notify(method string, params any) error {
@@ -319,10 +336,15 @@ func (c *Client) ListTools() ([]Tool, error) {
 
 // CallTool invokes one tool and maps the content blocks to text.
 func (c *Client) CallTool(tool string, args json.RawMessage) (CallResult, error) {
+	return c.CallToolContext(stdctx.Background(), tool, args)
+}
+
+// CallToolContext is CallTool with cancellation propagated to the transport.
+func (c *Client) CallToolContext(ctx stdctx.Context, tool string, args json.RawMessage) (CallResult, error) {
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
 	}
-	res, err := c.call("tools/call", map[string]any{"name": tool, "arguments": args})
+	res, err := c.callContext(ctx, "tools/call", map[string]any{"name": tool, "arguments": args})
 	if err != nil {
 		return CallResult{}, err
 	}
