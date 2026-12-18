@@ -97,6 +97,7 @@ type SnapshotMessage struct {
 type Snapshot struct {
 	SessionID string            `json:"sessionId"`
 	Model     string            `json:"model,omitempty"`
+	Running   bool              `json:"running,omitempty"`
 	Messages  []SnapshotMessage `json:"messages"`
 	TotalIn   int               `json:"totalIn"`
 	TotalOut  int               `json:"totalOut"`

@@ -141,3 +141,50 @@ func TestGUIShellMarkup(t *testing.T) {
 		t.Error("indexHTML contains a backslash-quote escape — this is a JS syntax error that dead-loads the entire GUI")
 	}
 }
+
+func TestGUIWebUIAccessibilityAndResponsiveShell(t *testing.T) {
+	for _, want := range []string{
+		`<html lang="en">`, `name="viewport"`, `@media (max-width:900px)`, `@media (max-width:640px)`,
+		`@media (prefers-reduced-motion: reduce)`, `--faint:#8b8b96`, `outline:2px solid var(--accent)`,
+		`id="menuBtn"`, `id="sideBackdrop"`, `aria-controls="side"`, `aria-expanded="false"`,
+		`role="dialog" aria-modal="true" aria-labelledby="settingsTitle"`, `aria-label="Close settings"`,
+		`role="tablist"`, `role="tabpanel"`, `role="alertdialog"`, `Allow for session`,
+		`id="stateText"`, `aria-label="Message omni"`, `aria-label="Thinking effort"`,
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Errorf("accessible/responsive shell missing %s", want)
+		}
+	}
+	// Invalid shorthand font declarations were silently dropped by browsers.
+	for _, bad := range []string{"font:10px inherit", "font:12px inherit"} {
+		if strings.Contains(indexHTML, bad) {
+			t.Errorf("invalid CSS font shorthand remains: %s", bad)
+		}
+	}
+}
+
+func TestGUIWebUIRunningStateStopAndBoardPolish(t *testing.T) {
+	for _, want := range []string{
+		"function syncRunningUI()", "interruptActive()", "turn.interrupt",
+		"sendBtn.textContent = running ? '■ stop' : 'send'", "v.running = !!(res.snapshot && res.snapshot.running)",
+		"v.el.className = 'logview' + (sid === id ? ' active' : '')", "syncRunningUI();",
+		"if (v.running) return;", "input.value = text; autoGrow();",
+		"function renderEmptyState(sid)", "What should we work on?", "prompt-chip",
+		"function sessionLabel(sid)", "const sessionTitles = {}",
+		"document.getElementById('frow').style.display = boardMode ? 'none' : ''",
+		"setBoardStatus(", "c.notes", "bnote-item", "retry worker", "boardStatus",
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Errorf("web UI behavior wiring missing %s", want)
+		}
+	}
+	// Worker completion must no longer clear the global chip unconditionally;
+	// the active view's running flag drives it instead.
+	if strings.Contains(indexHTML, "stateChip.classList.remove('on');\n      renderRecent();") {
+		t.Error("turn.complete still clears stateChip globally instead of syncing the active session")
+	}
+	// Board toolbar is hidden in Board mode; chat composer already hidden.
+	if !strings.Contains(indexHTML, "document.getElementById('frow').style.display = boardMode ? 'none' : '';") {
+		t.Error("chat-only #frow toolbar still visible in Board mode")
+	}
+}

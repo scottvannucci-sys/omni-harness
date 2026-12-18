@@ -450,6 +450,7 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 	if st := ws.open[id]; st != nil {
 		h.activeSess = id
 		snap := h.snapshotLocked(st.sess)
+		snap.Running = st.activeRunning
 		pending := st.approvalPending
 		pendingReq := st.approvalReq
 		h.mu.Unlock()
@@ -476,6 +477,7 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 		// our duplicate handle and keep the first live one.
 		h.activeSess = id
 		snap := h.snapshotLocked(existing.sess)
+		snap.Running = existing.activeRunning
 		h.mu.Unlock()
 		_ = s.Close()
 		return ipc.SessionResumeResult{SessionID: id, Snapshot: snap}, nil
@@ -484,6 +486,7 @@ func (h *serveHandler) SessionResume(id string, caller ipc.Emitter) (ipc.Session
 	h.sid2ws[id] = ws.name
 	h.activeSess = id // actual tab activity for parent-routed completion announcements
 	snap := h.snapshotLocked(s)
+	snap.Running = h.ws[wsName].open[id].activeRunning
 	h.mu.Unlock()
 	return ipc.SessionResumeResult{SessionID: s.ID, Snapshot: snap}, nil
 }
@@ -1632,7 +1635,9 @@ func (h *serveHandler) Snapshot(id string) (ipc.Snapshot, *ipc.RPCError) {
 	if st == nil {
 		return ipc.Snapshot{}, &ipc.RPCError{Code: ipc.CodeServerError, Message: "session not open: " + id}
 	}
-	return h.snapshotLocked(st.sess), nil
+	snap := h.snapshotLocked(st.sess)
+	snap.Running = st.activeRunning
+	return snap, nil
 }
 
 func (h *serveHandler) Attach(e ipc.Emitter) {
