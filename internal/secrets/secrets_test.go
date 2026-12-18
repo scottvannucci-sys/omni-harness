@@ -1,15 +1,32 @@
 package secrets
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func TestReadMissingCredentialGuidance(t *testing.T) {
-	_, err := Read("omni:test-does-not-exist-4711")
+	const name = "omni:test-does-not-exist-4711"
+	const envName = "OMNI_SECRET_OMNI_TEST_DOES_NOT_EXIST_4711"
+
+	if runtime.GOOS != "windows" {
+		t.Setenv(envName, "")
+	}
+
+	_, err := Read(name)
+
 	if err == nil {
 		t.Fatal("missing credential must error")
 	}
-	// the error must carry the cmdkey creation command (actionable guidance)
-	if !contains(err.Error(), "cmdkey /generic:omni:test-does-not-exist-4711") {
-		t.Fatalf("error missing cmdkey guidance: %v", err)
+
+	expected := envName
+
+	if runtime.GOOS == "windows" {
+		expected = "cmdkey /generic:" + name
+	}
+
+	if !contains(err.Error(), expected) {
+		t.Fatalf("error missing platform-specific guidance %q: %v", expected, err)
 	}
 }
 

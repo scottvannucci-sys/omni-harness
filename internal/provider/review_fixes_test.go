@@ -36,7 +36,12 @@ func TestReviewSparseToolCallIndicesDoNotPanic(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := NewOpenAI(OpenAIConfig{BaseURL: srv.URL + "/v1", Model: "m"})
-	evs, err := p.Stream(context.Background(), []Message{{Role: RoleUser, Content: "hi"}}, nil)
+	evs, err := p.Stream(context.Background(), []Message{{Role: RoleUser, Content: "hi"}}, []ToolDef{
+		{
+			Name:       "read_file",
+			Parameters: []byte(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +52,7 @@ func TestReviewSparseToolCallIndicesDoNotPanic(t *testing.T) {
 			done = &e
 		}
 	}
-	if done == nil || len(done.ToolCalls) != 1 || done.ToolCalls[0].ID != "c3" {
+	if done == nil || len(done.ToolCalls) != 1 || done.ToolCalls[0].ID != "c3" || done.ToolCalls[0].Name != "read_file" {
 		t.Fatalf("sparse tool index not assembled: %+v", done)
 	}
 }

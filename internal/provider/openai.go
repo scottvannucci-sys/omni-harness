@@ -184,8 +184,9 @@ func (o *OpenAI) StreamWithEffort(ctx context.Context, msgs []Message, tools []T
 	if effort == "low" || effort == "medium" || effort == "high" {
 		reqBody.ReasoningEffort = effort
 	} // "off" = omit for openai-dialect (the field cannot disable reasoning)
-	for _, t := range tools {
-		reqBody.Tools = append(reqBody.Tools, wireToolDef{Type: "function", Function: t})
+	wireNames, err := mapWireToolNames(&reqBody, tools)
+	if err != nil {
+		return nil, guidanceErr("invalid tool catalog: %v", err)
 	}
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
@@ -198,7 +199,7 @@ func (o *OpenAI) StreamWithEffort(ctx context.Context, msgs []Message, tools []T
 	}
 
 	events := make(chan Event, 64)
-	go o.parse(ctx, resp, events)
+	go o.parseWithToolNames(ctx, resp, events, wireNames)
 	return events, nil
 }
 
@@ -336,6 +337,10 @@ func (o *OpenAI) postWithRetry(ctx context.Context, payload []byte) (*http.Respo
 // parse consumes the SSE stream into events. Exactly one terminal event
 // (EventDone or EventError) is sent, then the channel closes.
 func (o *OpenAI) parse(ctx context.Context, resp *http.Response, events chan<- Event) {
+	o.parseWithToolNames(ctx, resp, events, nil)
+}
+
+func (o *OpenAI) parseWithToolNames(ctx context.Context, resp *http.Response, events chan<- Event, wireNames map[string]string) {
 	defer close(events)
 	defer resp.Body.Close()
 
@@ -375,7 +380,25 @@ func (o *OpenAI) parse(ctx context.Context, resp *http.Response, events chan<- E
 		for _, i := range indices { // deterministic order by index; tolerate sparse indices
 			a := calls[i]
 			raw := a.args.String()
-			tc := ToolCall{ID: a.id, Name: a.name}
+			name := a.name
+
+			if wireNames != nil {
+				canonical, ok := wireNames[name]
+
+				if !ok {
+					send(Event{
+						Kind: EventError,
+						Err: guidanceErr(
+							"model requested an unadvertised tool; no calls dispatched",
+						),
+					})
+					return
+				}
+
+				name = canonical
+			}
+
+			tc := ToolCall{ID: a.id, Name: name}
 			if raw == "" {
 				tc.Args = json.RawMessage("{}")
 			} else if json.Valid([]byte(raw)) {
