@@ -71,6 +71,23 @@ const indexHTML = `<!doctype html>
     background:none; border:1px dashed var(--line2); border-radius:8px; color:var(--dim);
     font:inherit; font-size:13px; cursor:pointer; transition:color .12s, border-color .12s; }
   .sidebtn:hover { color:var(--accent); border-color:var(--accent); }
+  [hidden] { display:none !important; }
+  .sidebtn.projbtn { border-style:solid; border-color:var(--line); margin-top:3px; }
+  .project-add { display:flex; flex-direction:column; gap:6px; margin:4px 8px 5px; padding:8px;
+    background:var(--panel); border:1px solid var(--line); border-radius:8px; }
+  .side-input { width:100%; min-width:0; background:var(--side); border:1px solid var(--line); border-radius:7px;
+    color:var(--text); font:inherit; font-size:12px; padding:6px 8px; outline:none; }
+  .side-input::placeholder { color:var(--faint); }
+  .side-input:focus { border-color:var(--accent); }
+  .project-add-actions { display:flex; gap:6px; }
+  .project-add-actions .mbtn { font-size:11.5px; padding:4px 10px; }
+  .project-add-actions .mbtn.primary { margin-right:auto; }
+  .project-err { color:var(--err); font-size:11px; line-height:1.4; }
+  .project-err:empty { display:none; }
+  .project-feedback { color:var(--dim); font-size:11px; line-height:1.4; padding:0 16px; }
+  .project-feedback:empty { display:none; }
+  .project-feedback.err { color:var(--err); }
+  .badge[hidden] { display:none !important; }
   details.recentblock { margin-top:2px; }
   details.recentblock summary { list-style:none; cursor:pointer; }
   details.recentblock summary::-webkit-details-marker { display:none; }
@@ -350,6 +367,19 @@ const indexHTML = `<!doctype html>
     <div id="sideScroll">
       <div class="sect">projects</div>
       <div id="projList"></div>
+      <button id="addProjectBtn" class="sidebtn projbtn" type="button" aria-expanded="false" aria-controls="projectAdd">＋ add project</button>
+      <div id="projectAdd" class="project-add" hidden>
+        <label class="sr-only" for="projectName">Project name (optional)</label>
+        <input id="projectName" class="side-input" type="text" placeholder="project name (optional)" autocomplete="off" spellcheck="false">
+        <label class="sr-only" for="projectPath">Existing folder path</label>
+        <input id="projectPath" class="side-input" type="text" placeholder="absolute folder path" autocomplete="off" spellcheck="false">
+        <div class="project-add-actions">
+          <button id="projectSave" class="mbtn primary" type="button">add &amp; switch</button>
+          <button id="projectCancel" class="mbtn" type="button">cancel</button>
+        </div>
+        <div id="projectErr" class="project-err" role="alert"></div>
+      </div>
+      <div id="projectFeedback" class="project-feedback" role="status" aria-live="polite"></div>
       <div class="sect">teammates</div>
       <div id="mateList"></div>
       <button id="newBtn" class="sidebtn">+ new session</button>
@@ -450,6 +480,10 @@ const hdr = document.getElementById('hdr'), modelChip = document.getElementById(
       stateChip = document.getElementById('stateChip'),
       openList = document.getElementById('openList'), recentList = document.getElementById('recentList'),
       projList = document.getElementById('projList'),
+      addProjectBtn = document.getElementById('addProjectBtn'), projectAdd = document.getElementById('projectAdd'),
+      projectName = document.getElementById('projectName'), projectPath = document.getElementById('projectPath'),
+      projectSave = document.getElementById('projectSave'), projectCancel = document.getElementById('projectCancel'),
+      projectErr = document.getElementById('projectErr'), projectFeedback = document.getElementById('projectFeedback'),
       mateList = document.getElementById('mateList'),
       footText = document.getElementById('footText'), spendFoot = document.getElementById('spendFoot'),
       spendChip = document.getElementById('spendChip'),
@@ -464,6 +498,8 @@ let settingsReturnFocus = null;
 const views = {};            // sid → {el, streamEl, inputHistory, historyPos}
 const pendingApprovals = {}; // sid → full approval.request payload
 const sessionTitles = {};    // sid → human-friendly task title for navigation
+let reviewCount = 0;         // review-column cards in the active workspace
+let lastReviewIds = {};      // baseline for "ready for review" notifications
 let activeSid = null;
 
 function viewOf(sid) {
@@ -561,6 +597,8 @@ function resetViews() {
   for (const id of Object.keys(views)) delete views[id];
   for (const id of Object.keys(pendingApprovals)) delete pendingApprovals[id];
   for (const id of Object.keys(sessionTitles)) delete sessionTitles[id];
+  reviewCount = 0;
+  lastReviewIds = {};
   activeSid = null;
   document.getElementById('log').innerHTML = '';
   syncRunningUI();
@@ -582,6 +620,99 @@ async function refreshCatalog() {
     }
   } catch {}
   return CATALOG;
+}
+
+function updateReviewBadgeEl(badge) {
+  if (!badge) return;
+  const n = reviewCount;
+  badge.textContent = n ? String(n) : '';
+  badge.hidden = !n;
+  badge.title = n ? n + ' card' + (n === 1 ? '' : 's') + ' waiting in review — click to open the board' : '';
+  badge.setAttribute('aria-label', n ? n + ' card' + (n === 1 ? '' : 's') + ' waiting in review' : '');
+}
+function setProjectFeedback(msg, isErr) {
+  projectFeedback.textContent = msg || '';
+  projectFeedback.classList.toggle('err', !!isErr);
+}
+function setProjectForm(open) {
+  projectAdd.hidden = !open;
+  addProjectBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  addProjectBtn.textContent = open ? '× close' : '＋ add project';
+  projectErr.textContent = '';
+  if (open) requestAnimationFrame(() => projectName.focus());
+}
+addProjectBtn.onclick = () => {
+  const opening = projectAdd.hidden;
+  setProjectFeedback('');
+  if (!opening) { projectName.value = ''; projectPath.value = ''; }
+  setProjectForm(opening);
+};
+projectCancel.onclick = () => {
+  projectName.value = ''; projectPath.value = '';
+  setProjectForm(false);
+  addProjectBtn.focus();
+};
+async function submitNewProject() {
+  if (projectSave.disabled) return;
+  const rawPath = projectPath.value.trim();
+  let name = projectName.value.trim();
+  projectErr.textContent = '';
+  if (!rawPath) { projectErr.textContent = 'Enter the folder path of an existing project directory.'; projectPath.focus(); return; }
+  if (!name) {
+    const clean = rawPath.replace(/[\\/]+$/, '');
+    const parts = clean.split(/[\\/]/).filter(Boolean);
+    name = parts.length ? parts[parts.length - 1] : '';
+  }
+  if (!name) { projectErr.textContent = 'Give this project a short name, for example "website".'; projectName.focus(); return; }
+  projectSave.disabled = true;
+  const label = projectSave.textContent;
+  projectSave.textContent = 'adding…';
+  setProjectFeedback('');
+  try {
+    await rpc('settings.addProject', {name, path: rawPath});
+    await refreshCatalog();
+    projectName.value = ''; projectPath.value = '';
+    setProjectForm(false);
+    const ok = await switchWorkspace(name, null);
+    if (ok) setProjectFeedback('Added and opened project "' + name + '".');
+  } catch (e) {
+    projectErr.textContent = e.message || String(e);
+  } finally {
+    projectSave.disabled = false;
+    projectSave.textContent = label;
+  }
+}
+projectSave.onclick = submitNewProject;
+for (const field of [projectName, projectPath]) {
+  field.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); submitNewProject(); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); projectCancel.onclick(); }
+  });
+}
+
+async function switchWorkspace(name, btn) {
+  const pr = (CATALOG.projects || []).find(p => p.name === name);
+  if (!pr) { setProjectFeedback('Project "' + name + '" is no longer configured.', true); return false; }
+  if (btn) btn.textContent = pr.name + ' …';
+  try {
+    await rpc('workspace.switch', {name: pr.name});
+    resetViews();
+    await refreshCatalog();
+    await refreshBoardBadges();
+    renderSidebar();
+    const sessions = await renderRecent();
+    if (sessions.length) await switchSession(sessions[0].id);
+    else await newSession();
+    closeSidebar();
+    row('▸', 'switched to workspace ' + pr.name + ' (' + pr.path + ')', 'dim');
+    renderSidebar();
+    return true;
+  } catch (e) {
+    if (btn) btn.textContent = pr.name;
+    setProjectFeedback('Could not open project "' + pr.name + '": ' + e.message, true);
+    row('▸', 'workspace switch failed: ' + e.message, 'err');
+    return false;
+  }
 }
 
 function renderSidebar() {
@@ -623,32 +754,24 @@ function renderSidebar() {
     const b = document.createElement('button');
     b.className = 'sideitem' + (pr.active ? ' active' : '');
     b.type = 'button';
+    b.dataset.project = pr.name;
     b.textContent = pr.name;
     if (pr.active) {
       const badge = document.createElement('span');
       badge.id = 'reviewBadge';
       badge.className = 'badge m';
       badge.style.marginLeft = 'auto';
+      updateReviewBadgeEl(badge);
       b.appendChild(badge);
     }
-    b.title = pr.path;
-    b.onclick = async () => {
-      if (pr.active) return;
-      b.textContent = pr.name + ' …';
-      try {
-        await rpc('workspace.switch', {name: pr.name});
-        resetViews();
-        await refreshCatalog();
-        const sessions = await renderRecent();
-        if (sessions.length) await switchSession(sessions[0].id);
-        else await newSession();
-        closeSidebar();
-        row('▸', 'switched to workspace ' + pr.name + ' (' + pr.path + ')', 'dim');
-        renderSidebar();
-      } catch (e) {
-        b.textContent = pr.name;
-        row('▸', 'workspace switch failed: ' + e.message, 'err');
+    b.title = pr.path + (pr.active && reviewCount ? ' · ' + reviewCount + ' waiting in review' : '');
+    b.onclick = () => {
+      if (pr.active) {
+        if (reviewCount > 0) { closeSidebar(); setPane('board'); }
+        return;
       }
+      setProjectFeedback('');
+      switchWorkspace(pr.name, b);
     };
     projList.appendChild(b);
   }
@@ -1367,7 +1490,6 @@ async function renderBoard() {
 }
 
 // ── board notifications + review badge ──────────────────────────────────
-let lastReviewIds = {};
 let toastAsked = false;
 function toast(title, body) {
   if (!('Notification' in window)) return;
@@ -1382,8 +1504,12 @@ async function refreshBoardBadges(pre) {
   try {
     const snap = pre || await rpc('board.get', {});
     const inReview = snap.cards.filter(c => c.column === 'review');
-    const badgeEl = document.getElementById('reviewBadge');
-    if (badgeEl) badgeEl.textContent = inReview.length || '';
+    reviewCount = inReview.length;
+    updateReviewBadgeEl(document.getElementById('reviewBadge'));
+    // Keep the sidebar title in sync with the badge count/affordance.
+    const activeProject = (CATALOG.projects || []).find(p => p.active);
+    const activeBtn = activeProject ? [...projList.children].find(b => b.dataset.project === activeProject.name) : null;
+    if (activeBtn) activeBtn.title = activeProject.path + (reviewCount ? ' · ' + reviewCount + ' waiting in review' : '');
     if (Object.keys(lastReviewIds).length) {
       for (const c of inReview) {
         if (!lastReviewIds[c.id]) toast('omni: card ready for review', c.id + ' — ' + c.title);
@@ -1693,8 +1819,9 @@ function renderProjects() {
           const wasActive = pr.active;
           note(res.note || 'removed');
           await openSettingsRefresh();
-          await refreshCatalog();
-          renderSidebar();
+    await refreshCatalog();
+    await refreshBoardBadges();
+    renderSidebar();
           if (wasActive) {
             resetViews();
             const sessions = await renderRecent();

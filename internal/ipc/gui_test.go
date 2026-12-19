@@ -188,3 +188,29 @@ func TestGUIWebUIRunningStateStopAndBoardPolish(t *testing.T) {
 		t.Error("chat-only #frow toolbar still visible in Board mode")
 	}
 }
+
+func TestGUIProjectSidebarAddAndReviewBadge(t *testing.T) {
+	for _, want := range []string{
+		`id="addProjectBtn"`, `aria-controls="projectAdd"`, `id="projectAdd"`,
+		`id="projectName"`, `id="projectPath"`, `id="projectSave"`, `id="projectCancel"`,
+		`id="projectErr"`, `id="projectFeedback"`, `add &amp; switch`,
+		"function updateReviewBadgeEl(badge)", "badge.hidden = !n;", "function submitNewProject()",
+		"settings.addProject", "await refreshCatalog();", "await switchWorkspace(name, null);",
+		"b.dataset.project = pr.name;", "reviewCount = inReview.length;",
+		"reviewCount = 0;", "if (reviewCount > 0) { closeSidebar(); setPane('board'); }",
+		"await refreshCatalog();\n    await refreshBoardBadges();\n    renderSidebar();",
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Errorf("project sidebar wiring missing %s", want)
+		}
+	}
+	// An empty review count used to leave an outlined empty pill on the active project.
+	if strings.Contains(indexHTML, "badgeEl.textContent = inReview.length || ''") {
+		t.Error("review badge still renders an empty pill for a zero count")
+	}
+	// Both the Settings modal and the sidebar use the same persistence RPC;
+	// adding from the sidebar must refresh the live catalog before switching.
+	if !strings.Contains(indexHTML, "async function switchWorkspace(name, btn)") {
+		t.Error("sidebar workspace switching is not centralized for add-and-switch flow")
+	}
+}
