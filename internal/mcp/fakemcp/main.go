@@ -27,6 +27,7 @@ type tool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"inputSchema"`
+	Annotations map[string]any  `json:"annotations,omitempty"`
 }
 
 func reply(id *json.Number, result any) {
@@ -63,11 +64,13 @@ func main() {
 					Name:        "echo",
 					Description: "Echoes the provided text back. Use for testing.",
 					InputSchema: json.RawMessage(`{"type":"object","properties":{"text":{"type":"string","description":"text to echo"}},"required":["text"]}`),
+					Annotations: map[string]any{"title": "Echo", "readOnlyHint": true},
 				},
 				{
 					Name:        "boom",
 					Description: "Always fails with isError=true. For error-path testing.",
 					InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+					Annotations: map[string]any{"readOnlyHint": false},
 				},
 				{
 					Name:        "crash",

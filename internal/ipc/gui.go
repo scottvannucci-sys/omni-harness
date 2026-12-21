@@ -1878,6 +1878,7 @@ function renderSafety() {
   const rows = [
     ['process sandbox (command trees die with their command)', S.sandbox],
     ['pre-approved read-only commands', S.allowReadonly],
+    ['approval mode: ' + (S.approvalMode || 'strict') + ' (relaxed pre-approves curated dev workflows and read-only MCP tools; auto only keeps the deny-list)', (S.approvalMode || 'strict') !== 'strict'],
     ['review file edits via approval flow', S.reviewEdits],
     ['daily token cap (' + (S.spend.cap ? S.spend.cap.toLocaleString() + ' tokens' : 'uncapped') + ')', S.spend.cap > 0],
   ];

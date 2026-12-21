@@ -12,6 +12,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+
+	"omni-harness/internal/engine"
 )
 
 // knownTopLevel is the set of sections this version models; unknown keys
@@ -46,6 +48,9 @@ func validateConfig(c *cfg) error {
 	// precise error instead ("could not list models … set OMNI_MODEL").
 	if c.sandboxMemMB < 0 {
 		return fmt.Errorf("safety.max_process_memory_mb must be >= 0 (got %d; 0 disables the cap)", c.sandboxMemMB)
+	}
+	if !engine.ValidApprovalMode(c.approvalMode) {
+		return fmt.Errorf("safety.approval_mode %q is invalid — use \"strict\" (ask beyond the read-only list), \"relaxed\" (also pre-approve curated dev workflows and read-only MCP tools), or \"auto\" (only the deny-list still gates)", c.approvalMode)
 	}
 	if c.maxWorkers < 0 {
 		return fmt.Errorf("agents.max_workers must be >= 0 (got %d)", c.maxWorkers)

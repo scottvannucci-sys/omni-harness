@@ -762,6 +762,7 @@ type SettingsSnapshot struct {
 	Sandbox       bool                `json:"sandbox"`
 	SandboxMemMB  int                 `json:"sandboxMemMB"`
 	AllowReadonly bool                `json:"allowReadonly"`
+	ApprovalMode  string              `json:"approvalMode"`
 	ReviewEdits   bool                `json:"reviewEdits"`
 	MaxTurnTokens int                 `json:"maxTurnTokens"`
 	Spend         SpendInfo           `json:"spend"`

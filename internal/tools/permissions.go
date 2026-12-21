@@ -49,6 +49,24 @@ func PermissionFor(t Tool) Permission {
 	return PermApprovalRequired
 }
 
+// ReadOnlyHinted is implemented by tools whose backing service declares that
+// the operation only reads. MCP servers expose this as annotations.readOnlyHint.
+// Relaxed approval mode trusts an explicit true; a missing/false hint stays
+// approval-required. This is advisory metadata, not a local permission level.
+type ReadOnlyHinted interface {
+	ReadOnlyHinted() bool
+}
+
+// DeclaresReadOnly reports whether a tool explicitly implements
+// ReadOnlyHinted and returns true. Checked only in relaxed mode after the
+// deny-list/allow-list gates; strict mode keeps every MCP tool gated.
+func DeclaresReadOnly(t Tool) bool {
+	if h, ok := t.(ReadOnlyHinted); ok {
+		return h.ReadOnlyHinted()
+	}
+	return false
+}
+
 // ---- workspace confinement ----
 
 // resolveExisting resolves symlinks along the deepest existing prefix of
@@ -231,8 +249,12 @@ var builtinReadOnlyPatterns = []string{
 	`^(type|cat|get-content)\b`,
 	`^(select-string|findstr|grep|rg)\b`,
 	`^(head|tail|wc)\b`,
-	`^(where|which|get-command)\b`,
-	`^(whoami|hostname)\b`,
+	`^(where|which|get-command|get-item|get-location|pwd|test-path|resolve-path|get-filehash)\b`,
+	`^(whoami|hostname|get-psdrive|uname|stat|du|df|file)\b`,
+	// Read-only PowerShell filters often end pipelines whose earlier stages
+	// are already pre-approved. Script-block variants still contain braces
+	// and are refused by the chain guard.
+	`^(sort-object|measure-object|select-object|format-table|format-list|out-string|get-unique|group-object)\b`,
 	`^(go|python|node|cargo|rustc) (version|--version)\b`,
 }
 

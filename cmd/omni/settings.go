@@ -52,6 +52,7 @@ func fileConfigFromCfg(c cfg) fileConfig {
 	fc.Safety.ReviewEdits = c.reviewEdits
 	dar := c.defaultAllowReadonly
 	fc.Safety.DefaultAllowReadonly = &dar
+	fc.Safety.ApprovalMode = c.approvalMode
 	sb := c.sandbox
 	fc.Safety.Sandbox = &sb
 	mem := c.sandboxMemMB
@@ -163,6 +164,7 @@ func (h *serveHandler) SettingsGet() (ipc.SettingsSnapshot, *ipc.RPCError) {
 		Sandbox:       c.sandbox,
 		SandboxMemMB:  c.sandboxMemMB,
 		AllowReadonly: c.defaultAllowReadonly,
+		ApprovalMode:  c.approvalMode,
 		ReviewEdits:   c.reviewEdits,
 		MaxTurnTokens: c.maxTurnTokens,
 	}

@@ -22,7 +22,7 @@ func overrideConfigFile(t *testing.T, content string) {
 
 func setEnv(t *testing.T, kv map[string]string) {
 	t.Helper()
-	for _, k := range []string{"OMNI_BASE_URL", "OMNI_API_KEY", "OMNI_MODEL", "OMNI_MAX_STEPS", "OMNI_MAX_OUTPUT", "OMNI_SESSIONS", "OMNI_SHOW_REASONING"} {
+	for _, k := range []string{"OMNI_BASE_URL", "OMNI_API_KEY", "OMNI_MODEL", "OMNI_MAX_STEPS", "OMNI_MAX_OUTPUT", "OMNI_SESSIONS", "OMNI_SHOW_REASONING", "OMNI_APPROVAL_MODE"} {
 		t.Setenv(k, "") // clear ambient env so tests are hermetic
 		os.Unsetenv(k)
 	}

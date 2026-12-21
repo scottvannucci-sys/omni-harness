@@ -3,7 +3,9 @@ package tools
 // MCP bridge (v1.1, round 2 adds reconnect-with-backoff): MCP server tools
 // register into the omni registry as namespaced adapters ("server.tool").
 // JSON schema passes through; results map back through our guidance rules;
-// every MCP tool is approval-required — fail closed (docs/specs/mcp.md).
+// every MCP tool is approval-required — fail closed (docs/specs/mcp.md);
+// relaxed approval mode may honor an explicit annotations.readOnlyHint=true,
+// while strict mode and missing/false hints keep every call gated.
 // If the server process dies, the next use reconnects (capped attempts),
 // so a crash degrades to one failed call, not a dead toolset.
 
@@ -82,6 +84,15 @@ func (t MCPTool) Def() provider.ToolDef {
 }
 
 func (t MCPTool) PermLevel() Permission { return PermApprovalRequired } // fail closed
+
+// ReadOnlyHinted reports the server's explicit MCP annotations.readOnlyHint.
+// It never changes the tool's permission class: strict mode still asks for
+// every MCP call; relaxed mode may skip the prompt for an explicit true.
+func (t MCPTool) ReadOnlyHinted() bool {
+	return t.Tool.Annotations != nil &&
+		t.Tool.Annotations.ReadOnlyHint != nil &&
+		*t.Tool.Annotations.ReadOnlyHint
+}
 
 func (t MCPTool) Exec(ctx stdctx.Context, raw json.RawMessage) (string, error) {
 	client, err := t.conn.live()

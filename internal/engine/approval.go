@@ -2,10 +2,13 @@ package engine
 
 // Approval flow (ROADMAP v0.4, docs/specs/safety.md): approval-required
 // tools suspend the turn until a human decides. The deny-list runs first
-// (absolute), then session grants, then the Approver; headless runs without
-// an approver refuse with guidance. Every refusal is a guidance tool result
-// so the transcript stays recoverable and provider-valid (the tool message
-// must exist for the assistant's tool_call).
+// (absolute). Approval modes then decide what skips asking: strict (only
+// read-only lookups/user patterns), relaxed (default: plus curated dev
+// workflows, per-segment trusted chains, and MCP readOnlyHint tools), or auto
+// (never ask past the deny-list). Session grants and then the Approver decide
+// everything else; headless runs without an approver refuse with guidance.
+// Every refusal is a guidance tool result so the transcript stays recoverable
+// and provider-valid (the tool message must exist for the assistant's tool_call).
 
 import (
 	stdctx "context"
@@ -87,7 +90,8 @@ func (e *Engine) addGrant(sessionID, toolName string) {
 
 // headlessDenial is the default refusal when no approver exists.
 const headlessDenial = "Error: this action requires user approval, but no approver is available in headless mode — " +
-	"run `omni chat` or `omni serve` to decide interactively, or restart `omni run` with -auto-approve to allow commands without asking."
+	"run `omni chat` or `omni serve` to decide interactively, restart `omni run` with -auto-approve to allow commands without asking, " +
+	"or set safety.approval_mode to auto for config-wide auto-approval (the deny-list still applies)."
 
 // editReviewTools are file-modifying tools that safety.review_edits gates
 // through the approval flow with a diff preview (v1.1).
@@ -105,8 +109,14 @@ func (e *Engine) policyGate(ctx stdctx.Context, l Listener, sess *session.Sessio
 		return "", false // read-only / workspace-write tools self-police
 	}
 
+	// Command-shaped gates apply only to the shell tool. An MCP/custom tool
+	// whose arguments happen to contain a "command" field must not borrow the
+	// shell deny/allow lists (it could otherwise auto-approve itself with
+	// {"command":"dir"} or be denied as if it were a shell command).
+	isCommand := call.Name == "run_command"
+
 	// 1. deny-list is absolute (runs even with grants, allows, or auto-approve)
-	if cmd := commandOf(call); cmd != "" {
+	if cmd := commandOf(call); isCommand && cmd != "" {
 		if d := e.Tools.Env().DenyList(); d != nil {
 			if pat, hit := d.Match(cmd); hit {
 				return tools.DenialGuidance(cmd, pat), true
@@ -114,23 +124,43 @@ func (e *Engine) policyGate(ctx stdctx.Context, l Listener, sess *session.Sessio
 		}
 	}
 
-	// 2. allow-list: user pre-approved shapes (v1.1), plus the curated
-	//    built-in read-only list (v1.1, default on) — headless included
-	if cmd := commandOf(call); cmd != "" {
+	// 2. auto mode: after the absolute deny-list, never ask (deny-list still
+	//    applies to every command, grant, allow pattern and review prompt).
+	if mode := NormalizeApprovalMode(e.Cfg.ApprovalMode); mode == ApprovalModeAuto {
+		return "", false
+	}
+
+	// 3. allow-list: user pre-approved shapes (v1.1), plus the curated
+	//    built-in read-only list (v1.1, default on) — headless included.
+	//    Relaxed mode adds curated dev workflows (strictly single commands
+	//    for user regex patterns) and safe chains/pipelines whose every
+	//    top-level segment is itself built-in trusted.
+	if cmd := commandOf(call); isCommand && cmd != "" {
 		if a := e.Tools.Env().AllowList(); a != nil && a.Match(cmd) {
 			return "", false
 		}
 		if e.Cfg.DefaultAllowReadonly && tools.MatchBuiltinReadOnly(cmd) {
 			return "", false
 		}
+		if NormalizeApprovalMode(e.Cfg.ApprovalMode) == ApprovalModeRelaxed &&
+			tools.MatchRelaxedCommand(cmd, e.Cfg.DefaultAllowReadonly) {
+			return "", false
+		}
 	}
 
-	// 3. session grants
+	// 3b. relaxed mode trusts an MCP server's explicit readOnlyHint. Missing
+	//     or false annotations keep the tool approval-required, and strict
+	//     mode never consults the hint at all.
+	if NormalizeApprovalMode(e.Cfg.ApprovalMode) == ApprovalModeRelaxed && tools.DeclaresReadOnly(tool) {
+		return "", false
+	}
+
+	// 4. session grants
 	if e.hasGrant(sess.ID, call.Name) {
 		return "", false
 	}
 
-	// 4. headless default-deny
+	// 5. headless default-deny
 	if e.approver == nil {
 		if e.editReviewApplies(call.Name) {
 			return "Error: this file edit requires review (safety.review_edits is on), but no approver is available in headless mode — " +
@@ -139,7 +169,7 @@ func (e *Engine) policyGate(ctx stdctx.Context, l Listener, sess *session.Sessio
 		return headlessDenial, true
 	}
 
-	// 5. ask the human (turn suspends here)
+	// 6. ask the human (turn suspends here)
 	if l != nil {
 		l.ApprovalRequested(call.Name, argSummary(call))
 	}

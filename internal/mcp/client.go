@@ -28,11 +28,20 @@ type ServerConfig struct {
 	Env     map[string]string `json:"env,omitempty"`
 }
 
+// ToolAnnotations are the advisory hints an MCP server publishes alongside a
+// tool. Only readOnlyHint is consumed today: relaxed approval mode trusts an
+// explicit true to skip the prompt for a read-only MCP operation. Missing or
+// false hints stay approval-required.
+type ToolAnnotations struct {
+	ReadOnlyHint *bool `json:"readOnlyHint,omitempty"`
+}
+
 // Tool is one tool advertised by an MCP server.
 type Tool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description,omitempty"`
+	InputSchema json.RawMessage  `json:"inputSchema"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
 }
 
 // CallResult is the normalized result of tools/call.

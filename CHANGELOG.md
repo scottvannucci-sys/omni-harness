@@ -5,6 +5,26 @@ All notable changes to omni-harness. Dates are 2026.
 ## Unreleased (1.1 line)
 
 ### Added
+- **Relaxed approval mode (new default) — prompt-fatigue round** —
+  `safety.approval_mode` / `OMNI_APPROVAL_MODE` now selects `relaxed`
+  (default), `strict`, or `auto`. `relaxed` pre-approves a curated set of
+  everyday local dev workflows (`go test/build/vet/fmt/list/doc`, `cargo
+  test/build/check/clippy/bench/fmt/doc/metadata`, `pytest` / `python -m
+  pytest|unittest`, `node --test`, `npm`/`pnpm`/`yarn` `test`/`build`/`lint`/
+  `typecheck`/`check`/`format` scripts, `dotnet build/test`, and local
+  `git add` / `git commit` without amend/fixup), safe top-level chains and
+  pipelines whose every segment is already built-in trusted, platform-matched
+  benign output discards (`/dev/null` in POSIX sh, `$null` in PowerShell) and
+  `2>&1` fd duplication, and MCP tools whose server
+  explicitly declares `annotations.readOnlyHint: true`. Dangerous flags
+  (arbitrary `-exec`/`-toolexec`/`--config` runner overrides, output/profile
+  escapes), installs, publishing, network git, unknown scripts, ambiguous
+  shell syntax and MCP tools without a true hint still prompt (or headless-
+  deny). `strict` keeps the previous ask-first posture; `auto` never asks and
+  leaves only the absolute deny-list. `omni init`/`omni doctor`/Settings show
+  the mode. Also fixed: shell deny/allow lists now apply only to
+  `run_command`, never to an MCP or custom tool that happens to have a
+  `command` argument.
 - **Durable named teammates (multi-agent arc completion)** — spawn agents
   with a **name** (from chat via `spawn_agent`'s `name` parameter, from the
   GUI, or the new `agent.spawnNamed` RPC) and they become **persistent and

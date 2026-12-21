@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"omni-harness/internal/engine"
 	"omni-harness/internal/provider"
 )
 
@@ -57,6 +58,7 @@ type fileConfig struct {
 		CommandAllowPatterns []string `json:"command_allow_patterns"`
 		ReviewEdits          bool     `json:"review_edits"`
 		DefaultAllowReadonly *bool    `json:"default_allow_readonly"`
+		ApprovalMode         string   `json:"approval_mode"`
 		Sandbox              *bool    `json:"sandbox"`
 		MaxProcessMemoryMB   *int     `json:"max_process_memory_mb"`
 	} `json:"safety"`
@@ -103,6 +105,7 @@ type cfg struct {
 	allowPatterns         []string
 	reviewEdits           bool    // write/edit go through approval with a diff
 	defaultAllowReadonly  bool    // curated read-only commands pre-approved (default true)
+	approvalMode          string  // strict | relaxed (default) | auto
 	sandbox               bool    // OS process sandbox (Job Objects); default true
 	sandboxMemMB          int     // per-process memory cap; default 2048 (0 = none)
 	subagents             bool    // task tool enabled (v0.6); default true
@@ -169,6 +172,7 @@ func loadConfig() cfg {
 		reserveOutput:        4096,
 		subagents:            true,
 		defaultAllowReadonly: true,
+		approvalMode:         engine.ApprovalModeRelaxed,
 		sandbox:              true,
 		sandboxMemMB:         2048,
 		maxWorkers:           3,
@@ -221,6 +225,9 @@ func loadConfig() cfg {
 				c.reviewEdits = fc.Safety.ReviewEdits
 				if fc.Safety.DefaultAllowReadonly != nil {
 					c.defaultAllowReadonly = *fc.Safety.DefaultAllowReadonly
+				}
+				if v := strings.ToLower(strings.TrimSpace(fc.Safety.ApprovalMode)); v != "" {
+					c.approvalMode = v
 				}
 				if fc.Safety.Sandbox != nil {
 					c.sandbox = *fc.Safety.Sandbox
@@ -369,6 +376,9 @@ func loadConfig() cfg {
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_DEFAULT_ALLOW_READONLY")); v == "0" || strings.EqualFold(v, "false") {
 		c.defaultAllowReadonly = false
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("OMNI_APPROVAL_MODE"))); v != "" {
+		c.approvalMode = v
 	}
 	if v := strings.TrimSpace(os.Getenv("OMNI_SANDBOX")); v == "0" || strings.EqualFold(v, "false") {
 		c.sandbox = false

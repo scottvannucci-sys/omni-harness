@@ -59,6 +59,19 @@ func TestRegisterMCPToolsNamespaced(t *testing.T) {
 	if PermissionFor(tool) != PermApprovalRequired {
 		t.Fatal("MCP tools must be approval-required (fail closed)")
 	}
+	// Advisory MCP annotations are parsed but never change the permission
+	// class; only relaxed mode consults an explicit readOnlyHint=true.
+	if !DeclaresReadOnly(tool) {
+		t.Fatal("fs.echo advertises annotations.readOnlyHint=true")
+	}
+	boom, _ := reg.Get("fs.boom")
+	if PermissionFor(boom) != PermApprovalRequired || DeclaresReadOnly(boom) {
+		t.Fatal("readOnlyHint=false must stay approval-required and not declare read-only")
+	}
+	crash, _ := reg.Get("fs.crash")
+	if DeclaresReadOnly(crash) {
+		t.Fatal("a missing annotations object must not declare read-only")
+	}
 	// exec through the adapter
 	out, err := tool.Exec(stdctx.Background(), json.RawMessage(`{"text":"through the bridge"}`))
 	if err != nil || !strings.Contains(out, "echo: through the bridge") {

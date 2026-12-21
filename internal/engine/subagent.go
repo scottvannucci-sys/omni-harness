@@ -81,6 +81,7 @@ func (e *Engine) RunSubtask(ctx stdctx.Context, task string, maxSteps int) (stri
 			MaxToolOutputBytes:   e.Cfg.MaxToolOutputBytes,
 			ReviewEdits:          e.Cfg.ReviewEdits,
 			DefaultAllowReadonly: e.Cfg.DefaultAllowReadonly,
+			ApprovalMode:         e.Cfg.ApprovalMode,
 			MaxTurnTokens:        e.Cfg.MaxTurnTokens,
 		},
 		// L stays nil: the child runs silently; its transcript tells the story

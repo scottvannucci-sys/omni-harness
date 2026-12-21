@@ -7,6 +7,7 @@ import (
 	stdctx "context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,9 +39,46 @@ type Config struct {
 	// DefaultAllowReadonly pre-approves the curated read-only command list
 	// (safety.default_allow_readonly, v1.1). Default: true.
 	DefaultAllowReadonly bool
+	// ApprovalMode selects the approval posture (safety.approval_mode):
+	//   strict  — only the built-in read-only list / user allow-list skip
+	//   relaxed — additionally pre-approve curated dev workflows (and safe
+	//             chains of trusted commands) plus MCP readOnlyHint tools
+	//   auto    — never ask; only the absolute deny-list still refuses
+	// The zero value / unrecognized value is strict (fail closed).
+	ApprovalMode string
 	// MaxTurnTokens aborts a turn once its model output exceeds this many
 	// tokens (0 = unlimited). The transcript stays resumable.
 	MaxTurnTokens int
+}
+
+// Approval modes understood by safety.approval_mode.
+const (
+	ApprovalModeStrict  = "strict"
+	ApprovalModeRelaxed = "relaxed"
+	ApprovalModeAuto    = "auto"
+)
+
+// NormalizeApprovalMode lower-cases a configured mode and maps anything not
+// understood to strict (the safest posture). validateConfig rejects unknown
+// values at startup; direct engine callers fail closed here.
+func NormalizeApprovalMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case ApprovalModeAuto:
+		return ApprovalModeAuto
+	case ApprovalModeRelaxed:
+		return ApprovalModeRelaxed
+	default:
+		return ApprovalModeStrict
+	}
+}
+
+// ValidApprovalMode reports whether mode names a supported posture.
+func ValidApprovalMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case ApprovalModeStrict, ApprovalModeRelaxed, ApprovalModeAuto:
+		return true
+	}
+	return false
 }
 
 func (c *Config) defaults() {

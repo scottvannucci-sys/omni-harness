@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"omni-harness/internal/engine"
 	"omni-harness/internal/ipc"
 	"omni-harness/internal/mcp"
 	"omni-harness/internal/provider"
@@ -52,6 +53,7 @@ func initCmd(args []string) error {
 		},
 		"safety": map[string]any{
 			"command_deny_patterns": []string{},
+			"approval_mode":         engine.ApprovalModeRelaxed,
 		},
 		"ui":           map[string]any{"show_reasoning": false},
 		"sessions_dir": ".omni/sessions",
@@ -69,6 +71,18 @@ func initCmd(args []string) error {
 	fmt.Println("  3. run: omni doctor   — verify everything connects")
 	fmt.Println("  4. run: omni run \"your first task\"")
 	return nil
+}
+
+// mcpReadOnlyHints counts tools whose server explicitly declared the MCP
+// annotations.readOnlyHint=true advisory that relaxed mode may trust.
+func mcpReadOnlyHints(toolList []mcp.Tool) int {
+	count := 0
+	for _, tl := range toolList {
+		if tl.Annotations != nil && tl.Annotations.ReadOnlyHint != nil && *tl.Annotations.ReadOnlyHint {
+			count++
+		}
+	}
+	return count
 }
 
 func doctorCmd(args []string) error {
@@ -101,7 +115,7 @@ func doctorCmd(args []string) error {
 	if _, err := tools.NewAllowList(c.allowPatterns); err != nil {
 		check("allow patterns", "invalid", false, err.Error())
 	} else {
-		detail := "none configured (commands will ask for approval)"
+		detail := "none configured — built-in mode lists still apply"
 		if len(c.allowPatterns) > 0 {
 			detail = fmt.Sprintf("%d pre-approved pattern(s)", len(c.allowPatterns))
 		}
@@ -110,7 +124,17 @@ func doctorCmd(args []string) error {
 	if c.defaultAllowReadonly {
 		check("readonly commands", "pre-approved (dir/ls, type/cat, grep, git status/diff/log, ...)", true, "disable with safety.default_allow_readonly:false")
 	} else {
-		fmt.Println("· readonly commands          disabled — every command asks for approval")
+		fmt.Println("· readonly commands          disabled — look-only built-ins are not pre-approved")
+	}
+	switch {
+	case !engine.ValidApprovalMode(c.approvalMode):
+		check("approval mode", fmt.Sprintf("%q is invalid", c.approvalMode), false, "use strict, relaxed, or auto in safety.approval_mode")
+	case engine.NormalizeApprovalMode(c.approvalMode) == engine.ApprovalModeAuto:
+		check("approval mode", "auto — never asks; the deny-list and workspace confinement still apply", true, "not a sandbox; set safety.approval_mode: strict to restore prompts")
+	case engine.NormalizeApprovalMode(c.approvalMode) == engine.ApprovalModeRelaxed:
+		check("approval mode", "relaxed — pre-approves curated dev workflows, safe chains, and MCP readOnlyHint tools", true, "unknown commands still ask; set safety.approval_mode: strict to opt out")
+	default:
+		check("approval mode", "strict — only read-only lookups and explicit allow patterns skip the prompt", true, "set safety.approval_mode: relaxed to pre-approve dev workflows")
 	}
 	if runtime.GOOS != "windows" {
 		// sandbox_other.go is a deliberate no-op stub (no POSIX process-group/
@@ -155,7 +179,7 @@ func doctorCmd(args []string) error {
 					check("mcp:"+name, "HTTP connected, tools/list failed", false, terr.Error())
 					continue
 				}
-				check("mcp:"+name, fmt.Sprintf("HTTP handshake OK — %d tool(s), %s", len(toolList), dur), true, "")
+				check("mcp:"+name, fmt.Sprintf("HTTP handshake OK — %d tool(s) (%d with readOnlyHint=true), %s", len(toolList), mcpReadOnlyHints(toolList), dur), true, "")
 				continue
 			}
 			if _, lookErr := exec.LookPath(sc.Command); lookErr != nil {
@@ -183,7 +207,7 @@ func doctorCmd(args []string) error {
 				check("mcp:"+name, "started, tools/list failed", false, fmt.Sprintf("%v (stderr: %s)", terr, logPath))
 				continue
 			}
-			check("mcp:"+name, fmt.Sprintf("live handshake OK — %d tool(s), %s%s", len(toolList), dur, samplingNote), true, "")
+			check("mcp:"+name, fmt.Sprintf("live handshake OK — %d tool(s) (%d with readOnlyHint=true), %s%s", len(toolList), mcpReadOnlyHints(toolList), dur, samplingNote), true, "")
 		}
 	}
 

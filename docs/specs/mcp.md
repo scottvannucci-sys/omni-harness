@@ -41,7 +41,14 @@ stdio transport: newline-delimited JSON-RPC 2.0 with the 2024-11-05 spec.
   tell the user").
 - **Fail closed**: every MCP tool is `approval-required` regardless of what
   it claims — the human decides per tool (allow_once / allow_session) or
-  allow-lists shapes they trust. The deny-list still runs first.
+  allow-lists shapes they trust. In `safety.approval_mode: "relaxed"`
+  (default), a tool whose server publishes `annotations.readOnlyHint: true`
+  is pre-approved; a missing, null, malformed or false hint stays gated. The
+  hint is advisory metadata from the user-configured server and never changes
+  the tool's declared permission level. `strict` mode ignores hints and asks
+  for every MCP call; `auto` bypasses approval prompts after the shell
+  deny-list. The deny-list still runs first for `run_command` only (an MCP
+  argument named `command` is never treated as a shell command).
 
 ## 4. Config
 
